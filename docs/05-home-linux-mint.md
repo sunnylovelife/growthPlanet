@@ -265,6 +265,19 @@ ss -tlnp | grep 8787                           # 应为 0.0.0.0:8787
 
 ## 5. systemd 守护进程
 
+**省事的做法**：在仓库根目录用普通账号执行（不要加 sudo，脚本需要时会自己调）：
+
+```bash
+bash scripts/service.sh            # 生成服务文件、开机自启、立即在后台启动
+bash scripts/service.sh restart    # 重启
+bash scripts/service.sh status     # 看状态
+bash scripts/service.sh logs       # 实时日志（Ctrl+C 退出）
+bash scripts/service.sh stop       # 停止
+bash scripts/service.sh uninstall  # 不要了就删掉
+```
+
+脚本会以**执行它的账号**运行服务，用当前 PATH 里的 node，仓库在哪就用哪的 `data/`。首次启动生成的初始密码会直接打印出来。下面是手动写服务文件的做法，和脚本生成的内容基本一致。
+
 创建 `/etc/systemd/system/growth-planet.service`（`sudo nano ...`）：
 
 ```ini
@@ -337,7 +350,7 @@ sudo ufw status
 2. 这台机器上停掉服务，把旧库挪开：
 
    ```bash
-   sudo systemctl stop growth-planet
+   bash scripts/service.sh stop
    sudo -iu growth bash -c "cd /opt/growthPlanet/data && mkdir -p old && mv growth.sqlite* old/ 2>/dev/null; true"
    ```
 
@@ -357,7 +370,7 @@ sudo ufw status
    sudo rsync -a /tmp/gp-videos/ /opt/growthPlanet/data/videos/
    sudo rsync -a /tmp/gp-photos/ /opt/growthPlanet/data/photos/
    sudo chown -R growth:growth /opt/growthPlanet/data
-   sudo systemctl start growth-planet
+   bash scripts/service.sh start
    ```
 
 SQLite 数据库文件在 ARM（M4）和 x86（这台机器）之间通用，不需要转换。账号密码随数据库一起过来，用 Mac 上的密码登录。
@@ -376,7 +389,7 @@ SQLite 数据库文件在 ARM（M4）和 x86（这台机器）之间通用，不
 ```bash
 ssh <账号>@<局域网IP>
 sudo -iu growth bash -c "cd /opt/growthPlanet && git pull && pnpm install --frozen-lockfile && pnpm --dir apps/kid build && pnpm --dir apps/admin build"
-sudo systemctl restart growth-planet
+bash scripts/service.sh restart
 ```
 
 [04-deploy.md](./04-deploy.md) 第 8 节末尾的注意事项同样适用：重启会中断正在进行的相册分片上传；涉及表结构的更新先备份；`playwright-core` 升级后要重新执行 4.3 节装对应版本的 Chromium。
@@ -422,11 +435,11 @@ rsync -avz <账号>@<局域网IP>:/opt/growthPlanet/data/photos/ ~/growthPlanet-
 ### 9.3 恢复
 
 ```bash
-sudo systemctl stop growth-planet
+bash scripts/service.sh stop
 sudo cp /home/growth/backup/growth-2026-11-28.sqlite /opt/growthPlanet/data/growth.sqlite
 sudo rm -f /opt/growthPlanet/data/growth.sqlite-wal /opt/growthPlanet/data/growth.sqlite-shm
 sudo chown growth:growth /opt/growthPlanet/data/growth.sqlite
-sudo systemctl start growth-planet
+bash scripts/service.sh start
 ```
 
 ## 10. 常见问题
@@ -435,7 +448,7 @@ sudo systemctl start growth-planet
 |------|------|
 | iPad 打不开，本机 `curl` 正常 | `sudo ufw status` 看是否放行 8787；确认 iPad 和这台机器在同一个 WiFi（有些路由器的「访客网络」是隔离的）；`ip -4 addr` 看 IP 是否变了（1.5 节） |
 | 一段时间后 iPad 打不开 | 多半是睡眠了或 WiFi 省电，检查 1.3、1.4 节；`journalctl -b -1 \| grep -i suspend` 看上次开机期间有没有挂起过 |
-| 本机 `curl` 也不通 | `systemctl status growth-planet`、`journalctl -u growth-planet -n 100` 看进程是否在跑、报什么错 |
+| 本机 `curl` 也不通 | `bash scripts/service.sh status` 看进程是否在跑，`bash scripts/service.sh logs` 看报什么错 |
 | 启动报 `node:sqlite` 找不到或 `.ts` 无法执行 | 用的不是 `/opt/node24/bin/node`，检查 systemd 文件里的 `ExecStart`；`node -v` 应为 v24 |
 | vite 构建或启动时报 `WebAssembly ... Out of memory` | `ulimit -v` 被限制了，见 1.1 节，改用 `scripts/build.mjs` 和 `dist/index.cjs` |
 | `pnpm install` 后构建报 esbuild / rollup 平台不对 | `node_modules` 是从别的机器拷过来的。`rm -rf node_modules apps/*/node_modules packages/*/node_modules` 后重新 `pnpm install` |
