@@ -146,8 +146,9 @@ sudo mkdir -p /opt/node24
 sudo tar -xJf "$NODE_TAR" -C /opt/node24 --strip-components=1
 /opt/node24/bin/node -v        # 应为 v24.x
 
-sudo /opt/node24/bin/corepack enable
-sudo /opt/node24/bin/corepack prepare pnpm@9.15.0 --activate
+# sudo 会重置 PATH，corepack 既要靠 PATH 找 node，也要靠它找自己，所以把 PATH 传进去
+sudo env PATH=/opt/node24/bin:$PATH corepack enable
+sudo env PATH=/opt/node24/bin:$PATH corepack prepare pnpm@9.15.0 --activate
 ```
 
 让 `growth` 用户和你自己的账号都能找到 node 和 pnpm：
