@@ -1,0 +1,14 @@
+docs/05-home-linux-mint.md
+  h_15504845cc6f56 149-151
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7fabac967360a46e4393090fe118f22b110f99fa",
+  "prompts": {},
+  "humans": {
+    "h_15504845cc6f56": {
+      "author": "sunnylovelife <602546990@qq.com>"
+    }
+  }
+}
