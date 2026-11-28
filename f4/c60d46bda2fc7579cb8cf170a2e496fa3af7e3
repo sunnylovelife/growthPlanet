@@ -1,0 +1,21 @@
+package.json
+  s_2f94df933f88df::t_3bbf0e249ce183 11-13
+pnpm-lock.yaml
+  s_2f94df933f88df::t_5e0e4e086bea03 9-13
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f4c60d46bda2fc7579cb8cf170a2e496fa3af7e3",
+  "prompts": {},
+  "sessions": {
+    "s_2f94df933f88df": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "ed1a0d63-cb08-440a-a18e-82f090a6771d",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "sunnylovelife <602546990@qq.com>"
+    }
+  }
+}
