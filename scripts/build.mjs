@@ -14,14 +14,27 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const esbuild = process.env.ESBUILD_BIN
-  || "/home/xue/.workbuddy/binaries/node/workspace/node_modules/@esbuild/linux-x64/bin/esbuild";
+
+// 直接调原生二进制，不 import esbuild 的 JS API（理由见文件头）。
+// 平台包按 process.arch 选：Rosetta 下跑 x64 的 Node，装上的也是 darwin-x64。
+function findEsbuild() {
+  if (process.env.ESBUILD_BIN) return process.env.ESBUILD_BIN;
+  try {
+    const fromEsbuild = createRequire(createRequire(path.join(root, "package.json")).resolve("esbuild"));
+    return fromEsbuild.resolve(`@esbuild/${process.platform}-${process.arch}/bin/esbuild`);
+  } catch {
+    return "/home/xue/.workbuddy/binaries/node/workspace/node_modules/@esbuild/linux-x64/bin/esbuild";
+  }
+}
+
+const esbuild = findEsbuild();
 
 if (!existsSync(esbuild)) {
-  console.error(`找不到 esbuild：${esbuild}\n装一个：cd ~/.workbuddy/binaries/node/workspace && npm i esbuild`);
+  console.error(`找不到 esbuild：${esbuild}\n先在仓库根目录 pnpm install，或用 ESBUILD_BIN=<path> 指定`);
   process.exit(1);
 }
 

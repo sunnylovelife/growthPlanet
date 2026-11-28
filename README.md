@@ -23,7 +23,7 @@ pnpm dev
 | [docs/02-requirements.md](./docs/02-requirements.md) | 需求清单 |
 | [docs/03-tech-design.md](./docs/03-tech-design.md) | 技术设计 |
 | [docs/04-deploy.md](./docs/04-deploy.md) | VPS 部署 |
-| [docs/05-home-mac-vm.md](./docs/05-home-mac-vm.md) | 家里 Mac 虚拟机部署 |
+| [docs/05-home-linux-mint.md](./docs/05-home-linux-mint.md) | 家里老 Mac（Linux Mint）局域网部署 |
 
 ## 仓库
 

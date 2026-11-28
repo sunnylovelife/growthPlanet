@@ -29,7 +29,7 @@
 | [02-requirements.md](./02-requirements.md) | 完整需求清单（P0/P1/P2）与 MVP 范围 |
 | [03-tech-design.md](./03-tech-design.md) | 架构、数据模型、API、动效与防刷设计（部分选型与实现有差异，见下文） |
 | [04-deploy.md](./04-deploy.md) | 海外 VPS（AlmaLinux 9）systemd + Caddy 部署 |
-| [05-home-mac-vm.md](./05-home-mac-vm.md) | 家里 Mac + VirtualBox 局域网调试部署 |
+| [05-home-linux-mint.md](./05-home-linux-mint.md) | 家里老 MacBook Pro 装 Linux Mint，局域网原生部署 |
 
 ---
 
@@ -230,7 +230,7 @@ growthPlanet/
 | 环境 | 文档 | 说明 |
 |------|------|------|
 | 海外 VPS | [04-deploy.md](./04-deploy.md) | HTTPS + Caddy；Node 监听 `127.0.0.1:8787`；数据目录 `<仓库>/data` |
-| 家里 Mac | [05-home-mac-vm.md](./05-home-mac-vm.md) | VirtualBox AlmaLinux 9，局域网 `http://MacIP:8787` |
+| 家里老 Mac | [05-home-linux-mint.md](./05-home-linux-mint.md) | Linux Mint 原生 systemd，局域网 `http://IP:8787` |
 
 生产启动需先构建前端：
 

@@ -52,11 +52,16 @@ if (!files.length) {
 const run = spawnSync(node, ["--test", ...files], {
   cwd: root,
   stdio: "inherit",
-  // jsdom 装在隔离工作区（不污染项目依赖），靠 NODE_PATH 让 kid 的界面测试找得到
+  // jsdom 装在隔离工作区（不污染项目依赖），靠 NODE_PATH 让 kid 的界面测试找得到；
+  // 工作区位置用 GP_JSDOM_MODULES=<某处/node_modules> 指定
   env: {
     ...process.env,
-    NODE_PATH: [path.join(root, "node_modules"), "/home/xue/.workbuddy/binaries/node/workspace/node_modules"]
-      .filter(Boolean)
+    NODE_PATH: [
+      path.join(root, "node_modules"),
+      process.env.GP_JSDOM_MODULES,
+      "/home/xue/.workbuddy/binaries/node/workspace/node_modules",
+    ]
+      .filter((dir) => dir && existsSync(dir))
       .join(path.delimiter),
   },
 });

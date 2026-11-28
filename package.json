@@ -8,5 +8,8 @@
     "start": "node --experimental-strip-types apps/server/src/index.ts",
     "build": "node scripts/build.mjs",
     "backup": "node scripts/backup.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
   }
 }

@@ -5,7 +5,7 @@
 // 来间接确认。jsdom 能真的把组件挂载起来、模拟输入和点击，至少能抓住"渲染就崩"这类问题。
 //
 // 两个环境约束：
-// 1. jsdom 装在隔离工作区（~/.workbuddy/binaries/node/workspace），靠 NODE_PATH 找得到，
+// 1. jsdom 装在隔离工作区（scripts/test.mjs 的 GP_JSDOM_MODULES），靠 NODE_PATH 找得到，
 //    不进项目依赖；找不到就跳过，不让别的测试跟着挂。
 // 2. 不能用 `act()` 配开发版 React——机器只剩几百 MB 内存，开发版 React DOM 会直接被
 //    OOM killer 干掉。产物用生产版 React，靠轮询等渲染落地。
@@ -24,21 +24,16 @@ import { VocabSession } from "../src/Vocab.tsx";
 
 declare const require: (id: string) => any;
 
-const WORKSPACE = "/home/xue/.workbuddy/binaries/node/workspace/node_modules";
-
 function loadJsdom(): { JSDOM: new (html: string, opts: { url: string }) => { window: any } } | null {
-  for (const id of ["jsdom", `${WORKSPACE}/jsdom`]) {
-    try {
-      return require(id);
-    } catch {
-      /* 换下一个位置找 */
-    }
+  try {
+    return require("jsdom");
+  } catch {
+    return null;
   }
-  return null;
 }
 
 const jsdom = loadJsdom();
-const skip = jsdom ? false : "没装 jsdom（npm i jsdom 到 ~/.workbuddy/binaries/node/workspace）";
+const skip = jsdom ? false : "没装 jsdom（npm i jsdom 到某个隔离目录，再用 GP_JSDOM_MODULES=<该目录>/node_modules 指过来）";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const win = () => (globalThis as Record<string, any>).window;
