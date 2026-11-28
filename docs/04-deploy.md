@@ -435,3 +435,66 @@ systemctl start growth-planet
 - 1GB 内存是硬约束：现有容器加本服务已接近上限，抖音下载（Chromium）会明显依赖 swap。家庭场景下载频率低，可以接受；若长期卡顿，建议升级到 2GB 套餐。
 - 转码很吃 CPU：2 核机器转码期间整机会比较忙，现有容器可能短暂变慢。家庭场景上传频率低，可以接受。
 - 登录失败计数保存在内存里，服务重启后清零。
+
+## 12. 本地开发机（受限环境）
+
+家庭开发机是 Linux Mint，shell 上有 `ulimit -v 4194304`（4GB 虚拟内存硬限制），
+导致 **Node 里任何 WebAssembly 实例化都会 OOM**。受影响的包括：
+
+- `vite build`（import 阶段就加载 undici 的 llhttp wasm）
+- `node --experimental-strip-types`（amaro wasm）
+- 内置 `fetch`（同上 undici）
+- **ESM 下 `import ... from "node:http"`**（会连带加载 undici 的 llhttp wasm）；
+  同样的事在 cjs 里 `require("node:http")` 就没事——这坑很反直觉，遇到奇怪的 wasm OOM 先怀疑它。
+
+所以本地改用 esbuild 原生二进制（纯内存拷贝，不碰 wasm）：
+
+```bash
+node scripts/build.mjs          # 孩子端 + 家长后台 + 服务端，产物与 vite 一致（assets/app.js）
+node scripts/build.mjs kid      # 只构建孩子端
+node scripts/build.mjs server   # 只构建服务端 → apps/server/dist/index.cjs
+node scripts/test.mjs           # 打包全部测试（cjs）后用 Node 22 跑 node --test
+node scripts/test.mjs --ui      # 额外跑 jsdom 界面测试（见下，默认不跑）
+node scripts/build.mjs verify   # 打包一次性验收脚本
+```
+
+**界面测试（`apps/kid/test/`）**
+
+这台机器**起不来真浏览器**，两条路都试过、都堵死（2026-11-22 实测）：
+
+- **Node 侧驱动**（`playwright-core` 的 JS 版）：一 require 就触发 undici 的 llhttp wasm，OOM。
+- **浏览器本身**：直接跑 `chrome` / `chrome-headless-shell`（`--no-sandbox --single-process --no-zygote`）
+  **直接 core dump**——`ulimit -v` 4GB 是硬上限（`ulimit -Hv` 同为 4194304，`ulimit -v unlimited`
+  报 Operation not permitted），Chromium 保留的虚拟地址空间根本放不下。
+- 换成 Python 版 playwright 能绕开 undici，但浏览器还是那个浏览器，一样 core dump。
+
+所以拼写题输入框、错词复习这些 UI 一度只能靠"产物里有这串字符"间接确认。
+现在用 jsdom 挂真组件、模拟输入点击；**要看真界面只能人工打开**。
+
+- jsdom 装在隔离工作区 `~/.workbuddy/binaries/node/workspace`，靠 `NODE_PATH` 找，**不进项目依赖**
+- 必须用生产版 React（`--define:process.env.NODE_ENV='"production"'`）：开发版 React DOM
+  比生产版大一个数量级，这几百 MB 剩余内存直接被 OOM killer 干掉
+- **默认不跑**：它要挂真 React，内存紧张时哪个用例赶上谷底，整个进程就被 undici 的 wasm OOM
+  带走，而且换着用例挂。留着是当"我什么时候想看一眼 UI"的工具，不进 `npm test`
+- 已知没覆盖表单提交（输入框回车 / 点确定）：一触发 form 的 submit 就会在收尾时 OOM，
+  查过 `http.request`、全局 fetch 替换、jsdom 定时器、`window.close` 都没定位到，
+  这条路径由服务端测试兜着
+
+- esbuild 必须带 `--charset=utf8`，否则产物里的中文会变成 `\uXXXX`。
+- 前端产物名固定（`assets/app.js` 走 immutable 长缓存），靠 `index.html` 里的 `?v=<内容哈希前 8 位>` 破缓存。
+- 测试必须跑在 **Node 22+**（`node:sqlite`），且被打成 cjs 再交给 `node --test`。
+- 本机起常驻服务不能用 `nohup`/`setsid`（会被回收），要用工作台的**后台任务**方式启动，
+  pid 回写到 `data/server.pid`。
+- curl 访问本机端口要加 `--noproxy '*'`（环境里有代理）。
+
+### 12.1 本机备份（`npm run backup`）
+
+本机的库跑在 WAL 模式下，**主文件 `growth.sqlite` 会长时间停在很小的体积上**（实测 132KB，
+还停在几天前的日期），真正的数据全在 `growth.sqlite-wal` 里。所以：
+
+- **不要用 `cp growth.sqlite` 备份**，那会拷出一个几乎是空的库；
+- 用 `npm run backup`（`scripts/backup.mjs`）：先 `PRAGMA wal_checkpoint(PASSIVE)` 把 WAL 尽量
+  并回主文件，再 `VACUUM INTO` 写一份自洽的单文件快照到 `data/backups/growth-<时间戳>.sqlite`，
+  然后对备份自己再跑一次 `integrity_check` 和行数核对，只保留最近 14 份。
+- 脚本同时会打印完整性检查和各表行数，可以当"体检"用。
+- 目录 `data/` 已在 `.gitignore` 里，备份不会被提交。

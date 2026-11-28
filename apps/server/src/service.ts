@@ -24,6 +24,7 @@ import {
   weekday,
 } from "../../../packages/shared/src/domain.ts";
 import { many, one, run, tx } from "./db.ts";
+import { createVocab } from "./vocab.ts";
 
 export class HttpError extends Error {
   status: number;
@@ -68,8 +69,7 @@ interface UserRow {
   locked_until: string | null;
 }
 
-interface ClaimRow {
-  id: number;
+interface ClaimRow {  id: number;
   child_id: number;
   source_type: string;
   source_id: string;
@@ -80,6 +80,24 @@ interface ClaimRow {
   perfect_week: number;
   week_start: string | null;
   status: string;
+}
+
+interface WatchRow {
+  id: number;
+  video_id: number;
+  purchase_id: number | null;
+  play_no: number;
+  started_at: string;
+  ended_at: string | null;
+  watched_seconds: number;
+  max_position_seconds: number;
+  duration_seconds: number;
+  completed: number;
+  end_reason: string | null;
+  seek_count: number;
+  device: string | null;
+  price: number | null;
+  purchase_date: string | null;
 }
 
 const TASKS = ["school_hw", "houhai_hw", "swim"] as const;
@@ -154,13 +172,40 @@ export function createService(db: DatabaseSync, clock: Clock, dataDir: string) {
   }
 
   function children() {
-    return many<{ id: number; username: string; display_role: string; nickname: string; outfit_id: string; status: string }>(db, `
-      SELECT u.id, u.username, u.display_role, u.status, p.nickname, p.outfit_id
+    return many<{ id: number; username: string; display_role: string; nickname: string; outfit_id: string; status: string; layout: string }>(db, `
+      SELECT u.id, u.username, u.display_role, u.status, p.nickname, p.outfit_id, p.layout
       FROM user u JOIN child_profile p ON p.user_id = u.id
       WHERE u.role = 'child' ORDER BY u.id`);
   }
 
+  /** focus：星球页只留背单词 + 奖励 + 影院；full：保留原来的每日任务体系。 */
+  function layoutOf(childId: number): "full" | "focus" {
+    const row = one<{ layout: string }>(db, "SELECT layout FROM child_profile WHERE user_id = ?", childId);
+    return row?.layout === "focus" ? "focus" : "full";
+  }
+
+  /** 视频上架是按孩子来的：孩子只能在影院里看到"发给他/她"的那几条。 */
+  function releasedTo(childId: number, videoId: number): boolean {
+    return Boolean(one(db, "SELECT id FROM video_release WHERE child_id = ? AND video_id = ?", childId, videoId));
+  }
+
+  function activeChildren() {
+    return children().filter((child) => child.status === "active");
+  }
+
+  function releaseRows(videoId: number) {
+    return many<{ child_id: number; published_at: string }>(db, "SELECT child_id, published_at FROM video_release WHERE video_id = ? ORDER BY child_id", videoId);
+  }
+
+  function watchable(videoId: number, childId: number) {
+    const video = one<{ id: number; duration_seconds: number; status: string; title: string; file_path: string | null }>(db, "SELECT * FROM video WHERE id = ?", videoId);
+    if (!video || video.status !== "ready" || !video.file_path) throw new HttpError(404, "视频还不能看");
+    if (!releasedTo(childId, videoId)) throw new HttpError(404, "这条视频没有发给你");
+    return video;
+  }
+
   function ensureWeek(childId: number, week: string) {
+    if (layoutOf(childId) === "focus") return;
     const eco = economy();
     for (const spec of weekPeriodSpecs(week, eco)) {
       run(db, `INSERT OR IGNORE INTO task_instance
@@ -298,6 +343,19 @@ export function createService(db: DatabaseSync, clock: Clock, dataDir: string) {
     }));
   }
 
+  // 背单词独立成模块，这里只给它接上日志、日期和发奖励的能力
+  const vocab = createVocab(db, {
+    nowIso,
+    today: () => dateKeyOf(clock.now()),
+    addDays,
+    logEvent,
+    grantReward: (input) => run(db, `INSERT INTO reward_claim
+      (child_id, source_type, source_id, amount, title, card_draws, breakdown_json, perfect_week, week_start, status, created_at)
+      VALUES (?, 'vocab', ?, ?, ?, 0, ?, 0, NULL, 'unclaimed', ?)`,
+      input.childId, input.sourceId, input.amount, input.title,
+      JSON.stringify({ base: input.amount, streakBonus: 0, note: input.note }), nowIso()).id,
+  });
+
   return {
     economy,
     saveEconomy(parentId: number, next: Economy) {
@@ -371,17 +429,21 @@ export function createService(db: DatabaseSync, clock: Clock, dataDir: string) {
     },
     kidHome(childId: number) {
       ensureCurrentWeeks();
+      const layout = layoutOf(childId);
+      const focus = layout === "focus";
       const key = dateKeyOf(clock.now());
       const week = weekStart(key);
-      const tasks = many<TaskRow>(db, "SELECT * FROM task_instance WHERE child_id = ? AND week_start = ? ORDER BY period_start, task_code", childId, week)
+      const tasks = focus ? [] : many<TaskRow>(db, "SELECT * FROM task_instance WHERE child_id = ? AND week_start = ? ORDER BY period_start, task_code", childId, week)
         .filter((row) => row.period_start <= key && row.period_end >= key);
       const unclaimed = many<ClaimRow>(db, "SELECT * FROM reward_claim WHERE child_id = ? AND status = 'unclaimed' AND amount > 0 ORDER BY id", childId);
       const notices = many<{ id: number; text: string }>(db, "SELECT id, text FROM notice WHERE child_id = ? AND read_at IS NULL ORDER BY id", childId);
       return {
         user: this.publicUser(childId),
+        layout,
         date: key,
+        modules: { tasks: !focus, vocab: true, videos: true, album: !focus, me: true },
         tasks: tasks.map(publicTask),
-        vocab: { name: "背单词", status: "placeholder", hint: "玩法还在设计，先占个位置" },
+        vocab: vocab.overview(childId),
         unclaimed: unclaimed.map((claim) => ({ id: claim.id, amount: claim.amount, title: claim.title, cardDraws: claim.card_draws, perfectWeek: claim.perfect_week === 1 })),
         notices,
         outfits: OUTFITS,
@@ -431,7 +493,9 @@ export function createService(db: DatabaseSync, clock: Clock, dataDir: string) {
       return children().filter((child) => child.status === "active").map((child) => ({
         ...child,
         balance: balanceOf(child.id),
-        tasks: many<TaskRow>(db, "SELECT * FROM task_instance WHERE child_id = ? AND period_start <= ? AND period_end >= ? ORDER BY task_code", child.id, key, key).map(publicTask),
+        // focus 孩子不走任务体系，列表里也不该再出现「待完成」——孩子端本来就不显示，
+        // 家长端还留着只会让人以为漏做了。
+        tasks: child.layout === "focus" ? [] : many<TaskRow>(db, "SELECT * FROM task_instance WHERE child_id = ? AND period_start <= ? AND period_end >= ? ORDER BY task_code", child.id, key, key).map(publicTask),
       }));
     },
     completeTask(parentId: number, taskId: number, completedAt?: string) {
@@ -485,13 +549,16 @@ export function createService(db: DatabaseSync, clock: Clock, dataDir: string) {
       return tx(db, () => {
         const claim = one<ClaimRow>(db, "SELECT * FROM reward_claim WHERE id = ? AND child_id = ?", claimId, childId);
         if (!claim || claim.status !== "unclaimed") throw new HttpError(400, "这份奖励已经领过了");
+        // 兜底：focus 孩子的旧任务奖励在 runJobs 里会被作废，但 30 秒的窗口里
+        // 前端还拿着旧数据，别让人把它领了。
+        if (claim.source_type === "task" && layoutOf(childId) === "focus") throw new HttpError(400, "这份奖励已作废：现在不用每日任务了");
         const changed = run(db, "UPDATE reward_claim SET status = 'claimed', claimed_at = ? WHERE id = ? AND status = 'unclaimed'", nowIso(), claim.id);
         if (changed.changes !== 1) throw new HttpError(400, "这份奖励已经领过了");
         const periodId = /^task:(\d+):/.exec(claim.source_id)?.[1];
         applyLedger({
           childId,
           amount: claim.amount,
-          type: claim.source_type === "task" ? "task_reward" : "other_income",
+          type: claim.source_type === "task" ? "task_reward" : claim.source_type === "vocab" ? "vocab_reward" : "other_income",
           title: claim.title,
           refType: periodId ? "task" : "claim",
           refId: periodId ?? String(claim.id),
@@ -566,8 +633,7 @@ export function createService(db: DatabaseSync, clock: Clock, dataDir: string) {
       });
     },
     quoteVideo(childId: number, videoId: number) {
-      const video = one<{ id: number; duration_seconds: number; published: number; status: string; title: string }>(db, "SELECT * FROM video WHERE id = ?", videoId);
-      if (!video || video.status !== "ready" || !video.published) throw new HttpError(404, "视频还不能看");
+      const video = watchable(videoId, childId);
       const open = one<{ id: number; plays_used: number }>(db, "SELECT * FROM video_purchase WHERE child_id = ? AND video_id = ? AND plays_used < 2 ORDER BY id DESC LIMIT 1", childId, videoId);
       if (open) return { freeReplay: true, price: 0, playNo: open.plays_used + 1, title: video.title, balance: balanceOf(childId) };
       const day = dateKeyOf(clock.now());
@@ -577,14 +643,13 @@ export function createService(db: DatabaseSync, clock: Clock, dataDir: string) {
       const long = video.duration_seconds > economy().video.longThresholdSeconds;
       return { freeReplay: false, price, dailyIndex, long, title: video.title, balance: balanceOf(childId), durationSeconds: video.duration_seconds };
     },
-    startPlay(childId: number, videoId: number, quotedPrice: number | null, idempotencyKey: string) {
+    startPlay(childId: number, videoId: number, quotedPrice: number | null, idempotencyKey: string, device?: string) {
       return tx(db, () => {
         const existing = one<{ token: string; id: number }>(db, "SELECT id, token FROM video_watch WHERE idempotency_key = ?", idempotencyKey);
         if (existing) return { watchId: existing.id, token: existing.token, reused: true };
         const live = one<{ token: string; id: number }>(db, "SELECT id, token FROM video_watch WHERE child_id = ? AND video_id = ? AND ended_at IS NULL AND token_expires_at >= ? ORDER BY id DESC LIMIT 1", childId, videoId, nowIso());
         if (live) return { watchId: live.id, token: live.token, reused: true };
-        const video = one<{ id: number; duration_seconds: number; published: number; status: string; file_path: string | null }>(db, "SELECT * FROM video WHERE id = ?", videoId);
-        if (!video || video.status !== "ready" || !video.published || !video.file_path) throw new HttpError(404, "视频还不能看");
+        const video = watchable(videoId, childId);
         const open = one<{ id: number; plays_used: number }>(db, "SELECT * FROM video_purchase WHERE child_id = ? AND video_id = ? AND plays_used < 2 ORDER BY id DESC LIMIT 1", childId, videoId);
         let purchaseId: number;
         let playNo: number;
@@ -608,31 +673,50 @@ export function createService(db: DatabaseSync, clock: Clock, dataDir: string) {
         }
         const token = randomBytes(18).toString("hex");
         const expires = toShanghaiIso(new Date(clock.now().getTime() + 60 * 1000));
-        const watchId = run(db, `INSERT INTO video_watch (purchase_id, child_id, video_id, play_no, token, idempotency_key, started_at, token_expires_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, purchaseId, childId, videoId, playNo, token, idempotencyKey, nowIso(), expires).id;
+        const watchId = run(db, `INSERT INTO video_watch (purchase_id, child_id, video_id, play_no, token, idempotency_key, started_at, token_expires_at, duration_seconds, device)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, purchaseId, childId, videoId, playNo, token, idempotencyKey, nowIso(), expires, video.duration_seconds, (device || "").slice(0, 60) || null).id;
         logEvent(childId, playNo === 1 ? "video_purchase" : "video_replay", { videoId, price, playNo });
         return { watchId, token, price, playNo, balance: balanceOf(childId) };
       });
     },
-    heartbeat(childId: number, watchId: number, seconds: number) {
+    heartbeat(childId: number, watchId: number, input: number | { position?: number; watched?: number; seeks?: number }) {
       const watch = one<{ id: number; child_id: number; ended_at: string | null }>(db, "SELECT * FROM video_watch WHERE id = ?", watchId);
       if (!watch || watch.child_id !== childId) throw new HttpError(404, "播放不存在");
       if (watch.ended_at) throw new HttpError(400, "这次播放已经结束");
+      const detail = typeof input === "number" ? { position: input, watched: input, seeks: 0 } : input;
+      const position = Math.max(0, Math.round(Number(detail.position ?? 0)));
+      const watched = Math.max(0, Math.round(Number(detail.watched ?? detail.position ?? 0)));
+      const seeks = Math.max(0, Math.round(Number(detail.seeks ?? 0)));
       const expires = toShanghaiIso(new Date(clock.now().getTime() + 60 * 1000));
-      run(db, "UPDATE video_watch SET watched_seconds = ?, last_heartbeat_at = ?, token_expires_at = ? WHERE id = ?", Math.max(0, Math.round(seconds)), nowIso(), expires, watchId);
+      // 心跳只往上加：网络抖动导致的重发不会把"看了多久"改小
+      run(db, `UPDATE video_watch
+        SET watched_seconds = MAX(watched_seconds, ?), max_position_seconds = MAX(max_position_seconds, ?),
+            seek_count = MAX(seek_count, ?), last_heartbeat_at = ?, token_expires_at = ?
+        WHERE id = ?`, watched, position, seeks, nowIso(), expires, watchId);
       return { ok: true };
     },
-    endWatch(childId: number, watchId: number, reason: string, seconds: number) {
-      const watch = one<{ id: number; child_id: number; video_id: number }>(db, "SELECT * FROM video_watch WHERE id = ?", watchId);
+    endWatch(childId: number, watchId: number, reason: string, seconds: number, detail?: { position?: number; watched?: number; seeks?: number }) {
+      const watch = one<{ id: number; child_id: number; video_id: number; watched_seconds: number; max_position_seconds: number; duration_seconds: number; seek_count: number }>(db, "SELECT * FROM video_watch WHERE id = ?", watchId);
       if (!watch || watch.child_id !== childId) throw new HttpError(404, "播放不存在");
-      run(db, "UPDATE video_watch SET ended_at = ?, end_reason = ?, watched_seconds = ?, completed = ? WHERE id = ? AND ended_at IS NULL", nowIso(), reason, Math.round(seconds), reason === "finished" ? 1 : 0, watchId);
-      logEvent(childId, "video_end", { watchId, reason, seconds });
-      return { ok: true };
+      const duration = watch.duration_seconds
+        || one<{ duration_seconds: number }>(db, "SELECT duration_seconds FROM video WHERE id = ?", watch.video_id)?.duration_seconds
+        || 0;
+      const position = Math.max(0, Math.round(Math.max(Number(detail?.position ?? seconds), seconds)));
+      const watched = Math.max(0, Math.round(Math.max(watch.watched_seconds, Number(detail?.watched ?? seconds))));
+      const seeks = Math.max(watch.seek_count, Math.round(Number(detail?.seeks ?? 0)));
+      // 播到 90% 之后关掉也算看完，避免片尾字幕没播完就被记成"没看完"
+      const completed = reason === "finished" || (duration > 0 && position >= duration * 0.9);
+      run(db, `UPDATE video_watch SET ended_at = ?, end_reason = ?, watched_seconds = ?, max_position_seconds = ?,
+        seek_count = ?, duration_seconds = ?, completed = ? WHERE id = ? AND ended_at IS NULL`,
+        nowIso(), reason, watched, Math.max(position, watch.max_position_seconds), seeks, duration, completed ? 1 : 0, watchId);
+      logEvent(childId, "video_end", { watchId, reason, seconds: watched, position, completed });
+      return { ok: true, watchedSeconds: watched, completed };
     },
-    coverSource(id: number, requirePublished: boolean) {
-      const video = one<{ file_path: string | null; status: string; published: number }>(db, "SELECT file_path, status, published FROM video WHERE id = ?", id);
+    /** childId 传了就是孩子端取封面，要再确认这条视频发给了这个孩子。 */
+    coverSource(id: number, childId?: number) {
+      const video = one<{ file_path: string | null; status: string }>(db, "SELECT file_path, status FROM video WHERE id = ?", id);
       if (!video || video.status !== "ready" || !video.file_path) throw new HttpError(404, "还没有封面");
-      if (requirePublished && !video.published) throw new HttpError(404, "还没有封面");
+      if (childId != null && !releasedTo(childId, id)) throw new HttpError(404, "还没有封面");
       const videosDir = path.resolve(dataDir, "videos") + path.sep;
       const file = path.resolve(video.file_path);
       if (!file.startsWith(videosDir)) throw new HttpError(404, "还没有封面");
@@ -656,8 +740,213 @@ export function createService(db: DatabaseSync, clock: Clock, dataDir: string) {
     },
     listVideos(childId?: number) {
       const rows = many<{ id: number; title: string; duration_seconds: number; status: string; error: string | null; published: number; created_at: string; source_url: string | null }>(db, "SELECT id, title, duration_seconds, status, error, published, created_at, source_url FROM video ORDER BY id DESC");
-      if (childId == null) return rows;
-      return rows.filter((row) => row.published && row.status === "ready").map((row) => ({ ...row, quote: this.quoteVideo(childId, row.id) }));
+      if (childId != null) {
+        const mine = new Set(many<{ video_id: number }>(db, "SELECT video_id FROM video_release WHERE child_id = ?", childId).map((row) => row.video_id));
+        return rows.filter((row) => mine.has(row.id) && row.status === "ready").map((row) => ({ ...row, quote: this.quoteVideo(childId, row.id) }));
+      }
+      const releases = many<{ video_id: number; child_id: number; published_at: string }>(db, "SELECT video_id, child_id, published_at FROM video_release ORDER BY video_id, child_id");
+      const byVideo = new Map<number, { childId: number; publishedAt: string }[]>();
+      for (const row of releases) {
+        byVideo.set(row.video_id, [...(byVideo.get(row.video_id) ?? []), { childId: row.child_id, publishedAt: row.published_at }]);
+      }
+      return rows.map((row) => ({ ...row, releases: byVideo.get(row.id) ?? [], published: byVideo.has(row.id) ? 1 : 0 }));
+    },
+    /** 按孩子上架：传进来的 childIds 就是最终名单，没在里面的会下架。 */
+    setVideoRelease(parentId: number, videoId: number, childIds: number[]) {
+      if (!one(db, "SELECT id FROM video WHERE id = ?", videoId)) throw new HttpError(404, "视频不存在");
+      const candidates = activeChildren();
+      const wanted = new Set(childIds.map(Number).filter((id) => candidates.some((child) => child.id === id)));
+      return tx(db, () => {
+        for (const child of candidates) {
+          const has = releasedTo(child.id, videoId);
+          if (wanted.has(child.id) && !has) {
+            run(db, "INSERT OR IGNORE INTO video_release (video_id, child_id, published_at, published_by) VALUES (?, ?, ?, ?)", videoId, child.id, nowIso(), parentId);
+          } else if (!wanted.has(child.id) && has) {
+            run(db, "DELETE FROM video_release WHERE video_id = ? AND child_id = ?", videoId, child.id);
+          }
+        }
+        run(db, "UPDATE video SET published = ? WHERE id = ?", wanted.size ? 1 : 0, videoId);
+        logAction(parentId, "release_video", "video", String(videoId), { childIds: [...wanted] });
+        return { videoId, childIds: [...wanted], releases: releaseRows(videoId) };
+      });
+    },
+    /** 家长后台「孩子」页的总览：每个孩子看片的情况，一行一个。 */
+    childWatchOverviews() {
+      const today = dateKeyOf(clock.now());
+      return activeChildren().map((child) => {
+        const releasedVideos = one<{ n: number }>(db, `SELECT COUNT(*) AS n FROM video_release r JOIN video v ON v.id = r.video_id
+          WHERE r.child_id = ? AND v.status = 'ready'`, child.id)?.n ?? 0;
+        const all = one<{ plays: number; seconds: number; completed: number }>(db, `SELECT COUNT(*) AS plays,
+          COALESCE(SUM(watched_seconds), 0) AS seconds, COALESCE(SUM(completed), 0) AS completed
+          FROM video_watch WHERE child_id = ?`, child.id) ?? { plays: 0, seconds: 0, completed: 0 };
+        const day = one<{ plays: number; seconds: number }>(db, `SELECT COUNT(*) AS plays, COALESCE(SUM(watched_seconds), 0) AS seconds
+          FROM video_watch WHERE child_id = ? AND started_at LIKE ?`, child.id, `${today}%`) ?? { plays: 0, seconds: 0 };
+        const watchedVideos = one<{ n: number }>(db, "SELECT COUNT(DISTINCT video_id) AS n FROM video_watch WHERE child_id = ?", child.id)?.n ?? 0;
+        const spend = one<{ s: number }>(db, "SELECT COALESCE(SUM(price), 0) AS s FROM video_purchase WHERE child_id = ?", child.id)?.s ?? 0;
+        const lastAt = one<{ at: string }>(db, "SELECT started_at AS at FROM video_watch WHERE child_id = ? ORDER BY id DESC LIMIT 1", child.id)?.at ?? null;
+        return {
+          id: child.id,
+          username: child.username,
+          nickname: child.nickname,
+          displayRole: child.display_role,
+          layout: child.layout,
+          balance: balanceOf(child.id),
+          releasedVideos,
+          watchedVideos,
+          plays: all.plays,
+          watchedSeconds: all.seconds,
+          completedPlays: all.completed,
+          completionRate: all.plays ? all.completed / all.plays : 0,
+          todayPlays: day.plays,
+          todaySeconds: day.seconds,
+          spend,
+          lastWatchAt: lastAt,
+        };
+      });
+    },
+    /** 「孩子」页点进去：这个孩子的视频列表 + 每条视频的观看数据 + 每一次播放的明细。 */
+    childVideoReport(childId: number) {
+      const child = this.publicUser(childId);
+      if (child.role !== "child") throw new HttpError(400, "只有孩子账号有观看记录");
+      const today = dateKeyOf(clock.now());
+      const videos = many<{ id: number; title: string; duration_seconds: number; status: string; published: number; created_at: string }>(db,
+        "SELECT id, title, duration_seconds, status, published, created_at FROM video ORDER BY id DESC");
+      const released = new Map<number, string>();
+      for (const row of many<{ video_id: number; published_at: string }>(db, "SELECT video_id, published_at FROM video_release WHERE child_id = ?", childId)) {
+        released.set(row.video_id, row.published_at);
+      }
+      const watches = many<WatchRow>(db, `SELECT w.id, w.video_id, w.purchase_id, w.play_no, w.started_at, w.ended_at, w.watched_seconds,
+          w.max_position_seconds, w.duration_seconds, w.completed, w.end_reason, w.seek_count, w.device, p.price, p.purchase_date
+        FROM video_watch w LEFT JOIN video_purchase p ON p.id = w.purchase_id
+        WHERE w.child_id = ? ORDER BY w.id DESC LIMIT 800`, childId);
+
+      const durationOf = (watch: WatchRow, fallback: number) => watch.duration_seconds || fallback || 0;
+      const percentOf = (watch: WatchRow, fallback: number) => {
+        const total = durationOf(watch, fallback);
+        if (!total) return 0;
+        return Math.min(1, Math.max(0, watch.max_position_seconds / total));
+      };
+      const view = (watch: WatchRow, fallback: number) => ({
+        id: watch.id,
+        playNo: watch.play_no,
+        startedAt: watch.started_at,
+        endedAt: watch.ended_at,
+        watchedSeconds: watch.watched_seconds,
+        positionSeconds: watch.max_position_seconds,
+        durationSeconds: durationOf(watch, fallback),
+        percent: percentOf(watch, fallback),
+        completed: watch.completed === 1,
+        endReason: watch.end_reason,
+        seeks: watch.seek_count,
+        device: watch.device,
+        price: watch.play_no === 1 ? (watch.price ?? 0) : 0,
+        purchaseDate: watch.purchase_date,
+        // 看了不到一半却标成看完，多半是拖动或异常，家长端会标出来
+        suspicious: watch.completed === 1 && watch.watched_seconds > 0 && watch.watched_seconds < durationOf(watch, fallback) * 0.5,
+      });
+
+      const byVideo = new Map<number, WatchRow[]>();
+      for (const watch of watches) byVideo.set(watch.video_id, [...(byVideo.get(watch.video_id) ?? []), watch]);
+
+      const items = videos
+        .filter((video) => released.has(video.id) || byVideo.has(video.id))
+        .map((video) => {
+          const list = (byVideo.get(video.id) ?? []).slice().sort((a, b) => b.id - a.id);
+          const views = list.map((watch) => view(watch, video.duration_seconds));
+          const plays = views.length;
+          const seconds = views.reduce((sum, item) => sum + item.watchedSeconds, 0);
+          const completedPlays = views.filter((item) => item.completed).length;
+          const paid = views.filter((item) => item.price > 0);
+          const days = new Set(views.map((item) => item.startedAt.slice(0, 10)));
+          const latest = views[0] ?? null;
+          return {
+            id: video.id,
+            title: video.title,
+            durationSeconds: video.duration_seconds,
+            status: video.status,
+            released: released.has(video.id),
+            releasedAt: released.get(video.id) ?? null,
+            stats: {
+              plays,
+              paidPlays: paid.length,
+              freeReplays: plays - paid.length,
+              watchedSeconds: seconds,
+              avgSeconds: plays ? Math.round(seconds / plays) : 0,
+              longestSeconds: views.reduce((max, item) => Math.max(max, item.watchedSeconds), 0),
+              avgPercent: plays ? views.reduce((sum, item) => sum + item.percent, 0) / plays : 0,
+              maxPercent: views.reduce((max, item) => Math.max(max, item.percent), 0),
+              completedPlays,
+              completionRate: plays ? completedPlays / plays : 0,
+              everCompleted: completedPlays > 0,
+              closedEarly: views.filter((item) => item.endReason && item.endReason !== "finished" && !item.completed).length,
+              seeks: views.reduce((sum, item) => sum + item.seeks, 0),
+              days: days.size,
+              spend: views.reduce((sum, item) => sum + item.price, 0),
+              firstAt: views.length ? views[views.length - 1].startedAt : null,
+              lastAt: latest?.startedAt ?? null,
+              lastEndReason: latest?.endReason ?? null,
+              lastPercent: latest?.percent ?? 0,
+              suspicious: views.some((item) => item.suspicious),
+            },
+            watches: views.slice(0, 30).map((item) => ({ ...item, percent: Number(item.percent.toFixed(3)) })),
+          };
+        })
+        .sort((a, b) => {
+          if (a.released !== b.released) return a.released ? -1 : 1;
+          return (b.stats.lastAt ?? "").localeCompare(a.stats.lastAt ?? "") || b.id - a.id;
+        });
+
+      const allViews = watches.map((watch) => {
+        const video = videos.find((row) => row.id === watch.video_id);
+        return view(watch, video?.duration_seconds ?? 0);
+      });
+      const plays = allViews.length;
+      const seconds = allViews.reduce((sum, item) => sum + item.watchedSeconds, 0);
+      const completedPlays = allViews.filter((item) => item.completed).length;
+      const todayViews = allViews.filter((item) => item.startedAt.startsWith(today));
+      const days: { date: string; plays: number; watchedSeconds: number; completedPlays: number }[] = [];
+      for (let i = 6; i >= 0; i--) {
+        const date = addDays(today, -i);
+        const ofDay = allViews.filter((item) => item.startedAt.startsWith(date));
+        days.push({
+          date,
+          plays: ofDay.length,
+          watchedSeconds: ofDay.reduce((sum, item) => sum + item.watchedSeconds, 0),
+          completedPlays: ofDay.filter((item) => item.completed).length,
+        });
+      }
+      const releasedCount = items.filter((item) => item.released).length;
+      return {
+        child: {
+          id: child.id,
+          username: child.username,
+          nickname: child.nickname,
+          displayRole: child.displayRole,
+          balance: child.balance ?? 0,
+        },
+        summary: {
+          releasedVideos: releasedCount,
+          unwatchedVideos: items.filter((item) => item.released && item.stats.plays === 0).length,
+          watchedVideos: items.filter((item) => item.stats.plays > 0).length,
+          finishedVideos: items.filter((item) => item.stats.everCompleted).length,
+          plays,
+          paidPlays: allViews.filter((item) => item.price > 0).length,
+          watchedSeconds: seconds,
+          avgSecondsPerPlay: plays ? Math.round(seconds / plays) : 0,
+          longestPlaySeconds: allViews.reduce((max, item) => Math.max(max, item.watchedSeconds), 0),
+          completedPlays,
+          completionRate: plays ? completedPlays / plays : 0,
+          closedEarlyPlays: allViews.filter((item) => item.endReason && item.endReason !== "finished" && !item.completed).length,
+          seeks: allViews.reduce((sum, item) => sum + item.seeks, 0),
+          spend: allViews.reduce((sum, item) => sum + item.price, 0),
+          todayPlays: todayViews.length,
+          todaySeconds: todayViews.reduce((sum, item) => sum + item.watchedSeconds, 0),
+          lastWatchAt: allViews.reduce<string | null>((max, item) => (!max || item.startedAt > max ? item.startedAt : max), null),
+        },
+        last7Days: days,
+        videos: items,
+        generatedAt: nowIso(),
+      };
     },
     addVideoFromShare(parentId: number, shareText: string) {
       const parsed = extractDouyin(shareText);
@@ -674,13 +963,23 @@ export function createService(db: DatabaseSync, clock: Clock, dataDir: string) {
       if (patch.filePath) run(db, "UPDATE video SET file_path = ?, status = 'ready', error = NULL WHERE id = ?", patch.filePath, id);
       if (patch.durationSeconds != null) run(db, "UPDATE video SET duration_seconds = ? WHERE id = ?", Math.round(patch.durationSeconds), id);
       if (patch.title) run(db, "UPDATE video SET title = ? WHERE id = ?", patch.title.slice(0, 80), id);
-      if (patch.published != null) run(db, "UPDATE video SET published = ? WHERE id = ?", patch.published ? 1 : 0, id);
+      // published 是"上架给所有孩子"的快捷方式，单个孩子的名单用 setVideoRelease
+      if (patch.published === true) {
+        for (const child of activeChildren()) {
+          run(db, "INSERT OR IGNORE INTO video_release (video_id, child_id, published_at, published_by) VALUES (?, ?, ?, NULL)", id, child.id, nowIso());
+        }
+      }
+      if (patch.published != null) {
+        if (!patch.published) run(db, "DELETE FROM video_release WHERE video_id = ?", id);
+        run(db, "UPDATE video SET published = ? WHERE id = ?", patch.published ? 1 : 0, id);
+      }
       return one(db, "SELECT * FROM video WHERE id = ?", id);
     },
     deleteVideo(parentId: number, id: number) {
       const video = one<{ file_path: string | null; status: string }>(db, "SELECT file_path, status FROM video WHERE id = ?", id);
       if (video && (video.status === "downloading" || video.status === "processing")) throw new HttpError(400, "视频还在处理，等一会儿再删");
       run(db, "DELETE FROM video WHERE id = ?", id);
+      run(db, "DELETE FROM video_release WHERE video_id = ?", id);
       const videosDir = path.resolve(dataDir, "videos") + path.sep;
       if (video?.file_path && path.resolve(video.file_path).startsWith(videosDir)) rmSync(video.file_path, { force: true });
       rmSync(path.join(dataDir, "covers", `${id}.jpg`), { force: true });
@@ -756,7 +1055,9 @@ export function createService(db: DatabaseSync, clock: Clock, dataDir: string) {
       if (input.password.length < 4) throw new HttpError(400, "密码至少 4 位");
       const id = run(db, "INSERT INTO user (username, password_hash, role, display_role, status, created_at) VALUES (?, ?, ?, ?, 'active', ?)", username, hashPassword(input.password), input.role, input.displayRole || (input.role === "child" ? "孩子" : "家长"), nowIso()).id;
       if (input.role === "child") {
-        run(db, "INSERT INTO child_profile (user_id, nickname, outfit_id) VALUES (?, ?, 'rocket')", id, (input.nickname || input.displayRole || username).slice(0, 12));
+        // 新孩子默认和现在的孩子一样用 focus 布局（星球页只有背单词、奖励、影院），
+        // 否则新建的账号会落回旧的每日任务版，页面看起来跟别的孩子不是一个 App。
+        run(db, "INSERT INTO child_profile (user_id, nickname, outfit_id, layout) VALUES (?, ?, 'rocket', 'focus')", id, (input.nickname || input.displayRole || username).slice(0, 12));
         run(db, "INSERT INTO pity (child_id, counter) VALUES (?, 0)", id);
       }
       logAction(parentId, "create_user", "user", String(id), { username, role: input.role });
@@ -778,7 +1079,16 @@ export function createService(db: DatabaseSync, clock: Clock, dataDir: string) {
       ensureCurrentWeeks();
       const stamp = nowIso();
       const eco = economy();
-      const pending = many<TaskRow>(db, "SELECT * FROM task_instance WHERE status = 'pending'");
+      // 切到 focus 之前留下的任务奖励（比如每晚 20:00 自动确认的游泳）会在孩子端变成
+      // 「有 N 份奖励」——可这个模式下根本没有任务，孩子也没法再做一次。
+      // 所以 focus 孩子的未领任务奖励一律作废，和当初小宇航员、小星的清理口径一致。
+      run(db, `UPDATE reward_claim SET status = 'revoked', amount = 0
+        WHERE status = 'unclaimed' AND source_type = 'task'
+          AND child_id IN (SELECT user_id FROM child_profile WHERE layout = 'focus')`);
+      // focus 模式的孩子已经不走任务体系，别让自动完成再给他们发奖励
+      const pending = many<TaskRow>(db, `SELECT t.* FROM task_instance t
+        JOIN child_profile p ON p.user_id = t.child_id
+        WHERE t.status = 'pending' AND p.layout != 'focus'`);
       for (const period of pending) {
         if (period.task_code === "swim") {
           const autoAt = atShanghai(period.period_start, eco.swimAuto);
@@ -793,6 +1103,50 @@ export function createService(db: DatabaseSync, clock: Clock, dataDir: string) {
     },
     activePeriodToday(task: "school_hw" | "houhai_hw" | "swim") {
       return activePeriod(task, dateKeyOf(clock.now()), economy());
+    },
+    // ---- 背单词 ----
+    vocabOverview(childId: number) {
+      return vocab.overview(childId);
+    },
+    vocabReport(childId: number) {
+      return vocab.report(childId);
+    },
+    vocabToday(childId: number) {
+      return vocab.today(childId);
+    },
+    vocabAnswer(childId: number, wordId: number, choice: string) {
+      return vocab.answer(childId, wordId, choice);
+    },
+    vocabFinish(childId: number) {
+      return vocab.finish(childId);
+    },
+    vocabSettings() {
+      return vocab.settings();
+    },
+    vocabLists(childId: number) {
+      return vocab.lists(childId);
+    },
+    vocabWords(childId: number, listId?: number) {
+      return vocab.words(childId, listId);
+    },
+    vocabAddWords(parentId: number, childId: number, listName: string, text: string) {
+      const result = vocab.addWords(childId, listName, text);
+      logAction(parentId, "vocab_add_words", "vocab", String(childId), { listName, added: result.added, skipped: result.skipped });
+      return result;
+    },
+    vocabSaveSettings(parentId: number, next: Partial<ReturnType<typeof vocab.settings>>) {
+      const saved = vocab.saveSettings(next);
+      logAction(parentId, "vocab_settings", "setting", "vocab", saved);
+      return saved;
+    },
+    /** 把一张词表复制给另一个孩子：两个孩子念同一本书时，家长不用粘两遍。 */
+    vocabCopyList(parentId: number, fromChildId: number, toChildId: number, listId: number) {
+      return vocab.copyList(fromChildId, toChildId, listId);
+    },
+    vocabRemoveWord(parentId: number, wordId: number) {
+      const result = vocab.removeWord(wordId);
+      logAction(parentId, "vocab_remove_word", "vocab", String(wordId), {});
+      return result;
     },
     addDays,
   };

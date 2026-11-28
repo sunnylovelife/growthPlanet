@@ -3,7 +3,10 @@
   "private": true,
   "scripts": {
     "dev": "node scripts/dev.mjs",
-    "test": "node --experimental-strip-types --test packages/shared/test/*.test.ts apps/server/test/*.test.ts",
-    "start": "node --experimental-strip-types apps/server/src/index.ts"
+    "test": "node scripts/test.mjs",
+    "test:ui": "node scripts/test.mjs --ui",
+    "start": "node --experimental-strip-types apps/server/src/index.ts",
+    "build": "node scripts/build.mjs",
+    "backup": "node scripts/backup.mjs"
   }
 }

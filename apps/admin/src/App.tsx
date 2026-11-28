@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
+import { VocabPanel } from "./VocabPanel";
 
 interface Task {
   id: number;
@@ -30,6 +31,7 @@ const VIDEO_STATUS: Record<string, string> = {
 };
 
 interface VideoProgress { phase: "opening" | "downloading" | "transcoding"; received: number; total: number | null; etaSeconds: number | null; speedBps: number }
+interface Release { childId: number; publishedAt: string }
 interface VideoRow {
   id: number;
   title: string;
@@ -38,8 +40,130 @@ interface VideoRow {
   published: number;
   duration_seconds: number;
   source_url: string | null;
+  releases?: Release[];
   progress?: VideoProgress | null;
 }
+
+interface ChildOverview {
+  id: number;
+  username: string;
+  nickname: string;
+  displayRole: string;
+  layout: string;
+  balance: number;
+  releasedVideos: number;
+  watchedVideos: number;
+  plays: number;
+  watchedSeconds: number;
+  completedPlays: number;
+  completionRate: number;
+  todayPlays: number;
+  todaySeconds: number;
+  spend: number;
+  lastWatchAt: string | null;
+}
+
+interface WatchDetail {
+  id: number;
+  playNo: number;
+  startedAt: string;
+  endedAt: string | null;
+  watchedSeconds: number;
+  positionSeconds: number;
+  durationSeconds: number;
+  percent: number;
+  completed: boolean;
+  endReason: string | null;
+  seeks: number;
+  device: string | null;
+  price: number;
+  purchaseDate: string | null;
+  suspicious: boolean;
+}
+
+interface VideoReport {
+  id: number;
+  title: string;
+  durationSeconds: number;
+  status: string;
+  released: boolean;
+  releasedAt: string | null;
+  stats: {
+    plays: number;
+    paidPlays: number;
+    freeReplays: number;
+    watchedSeconds: number;
+    avgSeconds: number;
+    longestSeconds: number;
+    avgPercent: number;
+    maxPercent: number;
+    completedPlays: number;
+    completionRate: number;
+    everCompleted: boolean;
+    closedEarly: number;
+    seeks: number;
+    days: number;
+    spend: number;
+    firstAt: string | null;
+    lastAt: string | null;
+    lastEndReason: string | null;
+    lastPercent: number;
+    suspicious: boolean;
+  };
+  watches: WatchDetail[];
+}
+
+interface KidReport {
+  child: { id: number; username: string; nickname: string; displayRole: string; balance: number };
+  summary: {
+    releasedVideos: number;
+    unwatchedVideos: number;
+    watchedVideos: number;
+    finishedVideos: number;
+    plays: number;
+    paidPlays: number;
+    watchedSeconds: number;
+    avgSecondsPerPlay: number;
+    longestPlaySeconds: number;
+    completedPlays: number;
+    completionRate: number;
+    closedEarlyPlays: number;
+    seeks: number;
+    spend: number;
+    todayPlays: number;
+    todaySeconds: number;
+    lastWatchAt: string | null;
+  };
+  last7Days: { date: string; plays: number; watchedSeconds: number; completedPlays: number }[];
+  videos: VideoReport[];
+  generatedAt: string;
+}
+
+const END_REASON: Record<string, string> = { finished: "播完", closed: "自己关掉", offline: "断网中断", error: "出错" };
+
+function fmtDuration(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  if (total < 60) return `${total} 秒`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `${minutes} 分 ${total % 60} 秒`;
+  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+}
+
+function fmtShort(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  if (total < 60) return `${total}秒`;
+  return `${Math.floor(total / 60)}分${String(total % 60).padStart(2, "0")}秒`;
+}
+
+function fmtPercent(value: number): string {
+  return `${Math.round(value * 100)}%`;
+}
+
+function fmtTime(iso: string | null): string {
+  if (!iso) return "还没看过";
+  return `${iso.slice(5, 10)} ${iso.slice(11, 16)}`;
+}
+
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${Math.round(bytes)} B`;
@@ -76,9 +200,16 @@ function progressLine(video: VideoRow): { text: string; percent: number | null }
 }
 interface UserRow { id: number; username: string; role: string; displayRole: string; status: string; nickname?: string }
 
+function releaseText(video: VideoRow, children: { id: number; nickname: string }[]): string {
+  const ids = (video.releases ?? []).map((item) => item.childId);
+  if (!ids.length) return "还没给孩子看";
+  const names = children.filter((child) => ids.includes(child.id)).map((child) => child.nickname);
+  return `已上架给 ${names.length ? names.join("、") : `${ids.length} 个孩子`}`;
+}
+
 export function App() {
   const [authed, setAuthed] = useState(false);
-  const [tab, setTab] = useState<"today" | "video" | "book" | "data" | "account">("today");
+  const [tab, setTab] = useState<"today" | "video" | "kids" | "vocab" | "book" | "data" | "account">("today");
   const [error, setError] = useState("");
   const [children, setChildren] = useState<ChildToday[]>([]);
   const [approvals, setApprovals] = useState<(Task & { child: { nickname: string } })[]>([]);
@@ -94,6 +225,9 @@ export function App() {
   const [logs, setLogs] = useState<{ id: number; action: string; createdAt: string; detail: string }[]>([]);
   const [users, setUsers] = useState<UserRow[]>([]);
   const [deadlines, setDeadlines] = useState<Record<number, string>>({});
+  const [overviews, setOverviews] = useState<ChildOverview[]>([]);
+  const [report, setReport] = useState<KidReport | null>(null);
+  const [openVideo, setOpenVideo] = useState<number | null>(null);
 
   async function loadToday() {
     const data = await api<{ children: ChildToday[]; approvals: (Task & { child: { nickname: string } })[] }>("/api/admin/today");
@@ -103,6 +237,43 @@ export function App() {
     const next: Record<number, string> = {};
     for (const child of data.children) for (const task of child.tasks) if (task.deadlineAt) next[task.id] = task.deadlineAt.slice(0, 16);
     setDeadlines(next);
+  }
+
+  async function loadVideos() {
+    setVideos((await api<{ videos: VideoRow[] }>("/api/admin/videos")).videos);
+  }
+
+  async function loadOverviews() {
+    try {
+      setOverviews((await api<{ children: ChildOverview[] }>("/api/admin/children")).children);
+    } catch (err) {
+      // 服务端还是旧版本时会走到这里，提示比一片空白好
+      setError(err instanceof Error && err.message === "没有这个页面" ? "服务端还是旧版本，重启服务后这个页面才有数据" : (err instanceof Error ? err.message : "加载失败"));
+    }
+  }
+
+  async function openKid(id: number) {
+    setError("");
+    setOpenVideo(null);
+    setReport(await api<KidReport>(`/api/admin/children/${id}/videos`));
+  }
+
+  /** 上架是"发给哪些孩子"：点一下就切换这个孩子能不能看到。 */
+  async function toggleRelease(video: VideoRow, childId: number) {
+    const current = new Set((video.releases ?? []).map((item) => item.childId));
+    if (current.has(childId)) current.delete(childId);
+    else current.add(childId);
+    return setRelease(video, [...current]);
+  }
+
+  async function setRelease(video: VideoRow, childIds: number[]) {
+    setError("");
+    try {
+      await api(`/api/admin/videos/${video.id}/release`, { method: "PUT", body: JSON.stringify({ childIds }) });
+      await loadVideos();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "上架失败");
+    }
   }
 
   const videoBusy = videos.some((video) => video.status === "queued" || video.status === "downloading" || video.status === "processing");
@@ -243,7 +414,24 @@ export function App() {
             <article className="card" key={video.id}>
               {(video.status === "ready" || video.status === "failed") && <img className="cover" src={`/api/admin/videos/${video.id}/cover`} alt="" onError={(event) => { event.currentTarget.style.display = "none"; }} />}
               <h2>{video.title}</h2>
-              <p className="muted">{VIDEO_STATUS[video.status] ?? video.status} · {video.duration_seconds} 秒 {video.published ? "· 已上架" : "· 未上架"}</p>
+              <p className="muted">{VIDEO_STATUS[video.status] ?? video.status} · {video.duration_seconds} 秒 · {releaseText(video, children)}</p>
+              {video.status === "ready" && (
+                <div className="release">
+                  <p className="muted" style={{ margin: "10px 0 6px" }}>谁能看（点名字切换）</p>
+                  <div className="row">
+                    {children.map((child) => {
+                      const on = (video.releases ?? []).some((item) => item.childId === child.id);
+                      return (
+                        <button key={child.id} className={on ? "chip on" : "chip"} onClick={() => void toggleRelease(video, child.id)}>
+                          {on ? "✓ " : ""}{child.nickname}
+                        </button>
+                      );
+                    })}
+                    <button className="chip plain" onClick={() => void setRelease(video, children.map((child) => child.id))}>全部上架</button>
+                    <button className="chip plain" onClick={() => void setRelease(video, [])}>全部下架</button>
+                  </div>
+                </div>
+              )}
               {line && (
                 <>
                   <p className="ok">{line.text}</p>
@@ -260,14 +448,137 @@ export function App() {
               {playingId === video.id && <video className="preview" src={`/api/admin/videos/${video.id}/file`} controls playsInline autoPlay />}
               <div className="row">
                 {video.status === "ready" && <button className="primary" onClick={() => setPlayingId(playingId === video.id ? null : video.id)}>{playingId === video.id ? "收起" : "播放"}</button>}
-                <button className="ghost" onClick={() => api(`/api/admin/videos/${video.id}`, { method: "PATCH", body: JSON.stringify({ published: !video.published }) }).then(() => api<{ videos: VideoRow[] }>("/api/admin/videos")).then((res) => setVideos(res.videos))}>{video.published ? "下架" : "上架"}</button>
-                {video.source_url && <button className="ghost" onClick={() => api(`/api/admin/videos/${video.id}/retry`, { method: "POST", body: "{}" })}>重试下载</button>}
+                {video.source_url && <button className="ghost" onClick={() => api(`/api/admin/videos/${video.id}/retry`, { method: "POST", body: "{}" }).then(loadVideos)}>重试下载</button>}
                 <button className="danger" onClick={() => api(`/api/admin/videos/${video.id}`, { method: "DELETE" }).then(() => setVideos(videos.filter((item) => item.id !== video.id)))}>删除</button>
               </div>
             </article>
             );
           })}
           {videos.length === 0 && <button className="ghost" onClick={() => api<{ videos: VideoRow[] }>("/api/admin/videos").then((res) => setVideos(res.videos))}>刷新视频</button>}
+        </>
+      )}
+      {tab === "kids" && (
+        <>
+          {!report && (
+            <>
+              <p className="muted">点一个孩子，看他/她的影院：看了几遍、看了多久、有没有看完。</p>
+              {overviews.map((child) => (
+                <article className="card kid-card" key={child.id} onClick={() => void openKid(child.id).catch((err) => setError(err.message))}>
+                  <div className="row" style={{ justifyContent: "space-between" }}>
+                    <div>
+                      <h2>{child.nickname}</h2>
+                      <p className="muted">{child.displayRole} · {child.balance} 星币 · 可看 {child.releasedVideos} 部</p>
+                    </div>
+                    <span className="go">查看 ›</span>
+                  </div>
+                  <div className="stat-grid">
+                    <div><b>{child.plays}</b><span>观看次数</span></div>
+                    <div><b>{fmtShort(child.watchedSeconds)}</b><span>累计时长</span></div>
+                    <div><b>{fmtPercent(child.completionRate)}</b><span>看完率</span></div>
+                    <div><b>{child.todayPlays}</b><span>今天看了</span></div>
+                  </div>
+                  <p className="muted">{child.lastWatchAt ? `最近一次 ${fmtTime(child.lastWatchAt)}` : "还没看过视频"}</p>
+                </article>
+              ))}
+              <button className="ghost wide" style={{ marginTop: 12 }} onClick={() => void loadOverviews()}>刷新</button>
+            </>
+          )}
+          {report && (
+            <>
+              <section className="card">
+                <div className="row" style={{ justifyContent: "space-between" }}>
+                  <button className="ghost" onClick={() => { setReport(null); void loadOverviews(); }}>‹ 返回</button>
+                  <span className="muted tiny">{report.generatedAt.slice(5, 16).replace("T", " ")} 更新</span>
+                </div>
+                <h2 style={{ marginTop: 10 }}>{report.child.nickname} 的影院</h2>
+                <p className="muted">{report.child.displayRole} · {report.child.balance} 星币 · 可看 {report.summary.releasedVideos} 部，其中 {report.summary.unwatchedVideos} 部还没看</p>
+                <div className="stat-grid">
+                  <div><b>{report.summary.plays}</b><span>观看次数</span></div>
+                  <div><b>{fmtShort(report.summary.watchedSeconds)}</b><span>累计时长</span></div>
+                  <div><b>{fmtShort(report.summary.avgSecondsPerPlay)}</b><span>平均每次</span></div>
+                  <div><b>{fmtShort(report.summary.longestPlaySeconds)}</b><span>最长一次</span></div>
+                  <div><b>{report.summary.completedPlays}</b><span>看完次数</span></div>
+                  <div><b>{fmtPercent(report.summary.completionRate)}</b><span>看完率</span></div>
+                  <div><b>{report.summary.finishedVideos}/{report.summary.watchedVideos}</b><span>看完的片数</span></div>
+                  <div><b>{report.summary.closedEarlyPlays}</b><span>中途退出</span></div>
+                  <div><b>{report.summary.spend}</b><span>花掉的星币</span></div>
+                  <div><b>{report.summary.seeks}</b><span>拖动次数</span></div>
+                  <div><b>{report.summary.todayPlays}</b><span>今天次数</span></div>
+                  <div><b>{fmtShort(report.summary.todaySeconds)}</b><span>今天时长</span></div>
+                </div>
+                <p className="muted">最近一次观看：{fmtTime(report.summary.lastWatchAt)}</p>
+              </section>
+              <section className="card">
+                <h2>最近 7 天</h2>
+                <div className="bars">
+                  {report.last7Days.map((day) => {
+                    const max = Math.max(1, ...report.last7Days.map((item) => item.plays));
+                    return (
+                      <div className="bar-col" key={day.date}>
+                        <span className="bar-val">{day.plays || ""}</span>
+                        <div className="bar-v"><i style={{ height: `${day.plays ? Math.max(8, Math.round(day.plays / max * 100)) : 0}%` }} /></div>
+                        <span className="bar-day">{day.date.slice(5)}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+                <p className="muted tiny">柱子是当天的观看次数，{report.last7Days.reduce((sum, day) => sum + day.watchedSeconds, 0) > 0 ? `7 天共看了 ${fmtShort(report.last7Days.reduce((sum, day) => sum + day.watchedSeconds, 0))}` : "7 天里还没看过"}</p>
+              </section>
+              <h2 style={{ marginTop: 18 }}>视频（{report.videos.length}）</h2>
+              {report.videos.length === 0 && <p className="muted">还没有给这个孩子上架视频。</p>}
+              {report.videos.map((video) => (
+                <article className="card" key={video.id}>
+                  <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
+                    <h2>{video.title}</h2>
+                    <span className={video.released ? "tag on" : "tag"}>{video.released ? "在影院里" : "已下架"}</span>
+                  </div>
+                  <p className="muted">{fmtDuration(video.durationSeconds)}{video.releasedAt ? ` · ${fmtTime(video.releasedAt)} 上架` : " · 没上架过"}</p>
+                  {video.stats.plays === 0 ? (
+                    <p className="muted">还没看过。</p>
+                  ) : (
+                    <>
+                      <div className="stat-grid small">
+                        <div><b>{video.stats.plays}</b><span>观看次数</span></div>
+                        <div><b>{fmtShort(video.stats.watchedSeconds)}</b><span>累计时长</span></div>
+                        <div><b>{fmtShort(video.stats.avgSeconds)}</b><span>平均每次</span></div>
+                        <div><b>{fmtPercent(video.stats.avgPercent)}</b><span>平均进度</span></div>
+                        <div><b>{video.stats.completedPlays}/{video.stats.plays}</b><span>看完次数</span></div>
+                        <div><b>{video.stats.spend}</b><span>花星币</span></div>
+                      </div>
+                      <p className="muted">
+                        {video.stats.everCompleted ? "看完了" : `最远看到 ${fmtPercent(video.stats.maxPercent)}`}
+                        {video.stats.freeReplays > 0 ? ` · ${video.stats.freeReplays} 次免费重看` : ""}
+                        {video.stats.paidPlays > 0 ? ` · 付费 ${video.stats.paidPlays} 次` : ""}
+                        {video.stats.closedEarly > 0 ? ` · ${video.stats.closedEarly} 次中途退出` : ""}
+                        {video.stats.seeks > 0 ? ` · 拖进度 ${video.stats.seeks} 次` : ""}
+                        {video.stats.days > 1 ? ` · 分 ${video.stats.days} 天看` : ""}
+                      </p>
+                      <p className="muted tiny">第一次 {fmtTime(video.stats.firstAt)} · 最近一次 {fmtTime(video.stats.lastAt)}</p>
+                      {video.stats.suspicious && <p className="error">有一次记成看完，但实际观看不到一半，可能拖了进度条。</p>}
+                      <button className="ghost" onClick={() => setOpenVideo(openVideo === video.id ? null : video.id)}>
+                        {openVideo === video.id ? "收起明细" : `看每次明细（最近 ${video.watches.length} 次）`}
+                      </button>
+                      {openVideo === video.id && video.watches.map((watch) => (
+                        <div className="watch-row" key={watch.id}>
+                          <div className="row" style={{ justifyContent: "space-between" }}>
+                            <b>第 {watch.playNo} 遍 · {fmtTime(watch.startedAt)}</b>
+                            <span className={watch.completed ? "ok" : "muted"}>{watch.completed ? "看完" : "没看完"}</span>
+                          </div>
+                          <p className="muted">
+                            看了 {fmtShort(watch.watchedSeconds)}（到 {fmtPercent(watch.percent)}）
+                            {" · "}{END_REASON[watch.endReason ?? ""] ?? watch.endReason ?? "没记录怎么结束的"}
+                            {watch.seeks > 0 ? ` · 拖了 ${watch.seeks} 次` : ""}
+                            {watch.price > 0 ? ` · ${watch.price} 星币` : " · 免费重看"}
+                          </p>
+                          {watch.device && <p className="muted tiny">{watch.device}</p>}
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </article>
+              ))}
+            </>
+          )}
         </>
       )}
       {tab === "book" && (
@@ -291,6 +602,7 @@ export function App() {
           <section className="card"><h2>你的操作</h2>{logs.map((log) => <p key={log.id}>{log.createdAt.slice(5, 16)} {log.action}</p>)}</section>
         </>
       )}
+      {tab === "vocab" && <VocabPanel />}
       {tab === "account" && (
         <section className="card">
           <button className="ghost" onClick={() => api<{ users: UserRow[] }>("/api/admin/users").then((res) => setUsers(res.users))}>刷新账号</button>
@@ -305,7 +617,9 @@ export function App() {
       )}
       <nav className="nav">
         <button className={tab === "today" ? "on" : ""} onClick={() => { setTab("today"); void loadToday(); }}>今天</button>
-        <button className={tab === "video" ? "on" : ""} onClick={() => { setTab("video"); void api<{ videos: VideoRow[] }>("/api/admin/videos").then((res) => setVideos(res.videos)); }}>视频</button>
+        <button className={tab === "video" ? "on" : ""} onClick={() => { setTab("video"); void loadVideos(); }}>视频</button>
+        <button className={tab === "kids" ? "on" : ""} onClick={() => { setTab("kids"); setReport(null); void loadOverviews(); }}>孩子</button>
+        <button className={tab === "vocab" ? "on" : ""} onClick={() => setTab("vocab")}>单词</button>
         <button className={tab === "book" ? "on" : ""} onClick={() => setTab("book")}>账本</button>
         <button className={tab === "data" ? "on" : ""} onClick={() => setTab("data")}>数据</button>
         <button className={tab === "account" ? "on" : ""} onClick={() => setTab("account")}>账号</button>

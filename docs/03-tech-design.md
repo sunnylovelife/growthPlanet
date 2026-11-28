@@ -140,6 +140,8 @@ erDiagram
   card ||--o{ child_card : in
   child ||--o{ event_log : produces
   video ||--o{ video_purchase : bought
+  video ||--o{ video_release : released_to
+  child ||--o{ video_release : can_see
   child ||--o{ video_purchase : buys
   video ||--o{ video_watch : watched
   child ||--o{ child_item : owns
@@ -166,7 +168,10 @@ erDiagram
 | `school_hw` | 周一~周四各一个周期；周五~周日合并为一个周期 | 19:30（合并周期取周日 19:30） | 3 | `{ "wed": 1, "fri": 2 }` |
 | `houhai_hw` | 每天一个周期 | 无 | 2 | `{ "wed": 1, "fri": 2 }` |
 | `swim` | 周一、周四 | 无（20:00 自动确认） | 2 | null |
-| `vocab` | 占位 | — | — | — |
+| `vocab` | 不走周期，见 6.4 | — | — | — |
+
+> `vocab` 只保留了 `task_definition` 里的占位行（老数据兼容），实际的每日一练、熟练度、
+> 发奖全部由 `vocab_*` 五张表自己管，不产生 `task_instance`。
 
 **task_instance**（任务周期实例，一个周期一条）
 `id, child_id, task_def_id, period_start(date), period_end(date), week_start(周一日期), deadline_at(可空, 家长可按人按天修改), status, completed_at, completed_via(parent_click|kid_photo|auto), confirmed_at, confirmed_by, photo_paths, photo_hashes, qualified(bool), base_reward, streak_bonus, reward_amount`
@@ -214,11 +219,13 @@ stateDiagram-v2
 **item / child_item**（装扮）
 `item: id, type(avatar|background|frame|title|pet|fx_theme), name, asset, price, unlock_rule(JSON)`
 
-**video / video_purchase / video_watch**
-`video: id, source_url, share_text, douyin_id, title, cover_path, file_path, duration_seconds(ffprobe 探测), status(queued|downloading|ready|failed), error, visible_child_ids, published, created_at`
+**video / video_release / video_purchase / video_watch**
+`video: id, source_url, share_text, douyin_id, title, cover_path, file_path, duration_seconds(ffprobe 探测), status(queued|downloading|ready|failed), error, published(是否有任一孩子可见), created_at`
+`video_release: id, video_id, child_id, published_at, published_by`，唯一索引 `(video_id, child_id)`；**上架是按孩子记的**，`video.published` 只是"至少发给了一个孩子"的派生标记，`visible_child_ids` 不再使用。
 `video_purchase: id, child_id, video_id, purchase_date, daily_index(当天第几个), price, max_plays(=2), plays_used, ledger_entry_id, created_at`
 唯一索引 `(child_id, purchase_date, daily_index)`，保证"当天第几个"在并发下也不会重复。
-`video_watch: id, purchase_id, child_id, video_id, play_no(1|2), started_at, last_heartbeat_at, ended_at, watched_seconds, completed, end_reason(finished|closed|network_lost)`
+`video_watch: id, purchase_id, child_id, video_id, play_no(1|2), started_at, last_heartbeat_at, ended_at, watched_seconds(真实播放时长，暂停不计), max_position_seconds(最远播到哪儿), duration_seconds(那次播放的片长), completed, end_reason(finished|closed|network_lost), seek_count(拖动次数), device(UA)`
+判定口径：`completed = end_reason = finished 或 max_position_seconds ≥ 0.9 × duration_seconds`（片尾字幕没播完不算没看完）；进度百分比一律用 `max_position_seconds / duration_seconds`。
 
 **event_log**（行为日志）
 `id, client_event_id(UUID, 去重), child_id, device_id, session_id, type, page, props(JSON), client_ts, server_ts`
@@ -300,9 +307,116 @@ function calcReward(def: TaskDefinition, period: TaskInstance, weekPeriods: Task
   - 20:00 后且奖励未领取 → `reward_claim` 置为 `revoked`；
   - 20:00 后且已领取 → 追加一条 -2 星币的 `reversal` 记录，余额可以因此为负。
 
-### 6.4 背单词（自愿）
+### 6.4 背单词（自愿，已实现）
 
-本期只占位：任务模板与孩子端卡片入口存在，玩法与奖励规则【待细化】。
+词表由家长在后台录入，孩子每天进来做一组题，做完结算发奖。逻辑分两层：纯规则在
+`packages/shared/src/vocab.ts`（可单测），读写与发奖在 `apps/server/src/vocab.ts`。
+
+**词表**
+
+- 家长粘贴文本，一行一个词：`apple<TAB>苹果`、`apple，苹果`、`apple - 苹果`、`apple 苹果` 都认。
+  退回"英文 空格 中文"时要求中文以汉字开头，否则 `look after 照顾` 会被拆错。
+- 去重按小写比：同一个词再录一次只更新意思并重新启用，不动熟练度。
+- 词表按 `vocab_list` 分组（单元名），删词是 `active = 0` 软删。
+
+**每天一组题**
+
+| 来源 | 条件 | 数量 |
+|------|------|------|
+| 复习 | `due_date <= 今天` | 最多 `reviewLimit`（默认 20） |
+| 新词 | 还没有进度记录 | `newPerDay`（默认 5） |
+
+- 组卷结果整份存进 `vocab_session.items_json`：刷新不变、可断点续做，答案只存在服务端不下发。
+- 题型按熟练度挑，`stage` 越高越难：
+
+| stage | 题型 |
+|-------|------|
+| 新词 / 0-1 | `en2zh`（英选汉） |
+| 2 | 60% `en2zh`，40% `zh2en`（汉选英） |
+| ≥ 3 | 35% `spell`（拼写），其余四选一 |
+
+- 拼写题给首字母提示（`apple` → `a____`，空格和连字符原样保留），拼写题的题干是中文意思，选项为空。
+- **判分口径**（`normalizeAnswer`，两边都先归一化再比）：转小写、压缩多余空格，另外还做了三件
+  在手机上一定会遇到的事——
+  1. 各种撇号统一：`’  ‘  ʼ  `  ´` 都按 `'` 算。iPhone 键盘的「智能标点」会把 `don't` 自动写成 `don’t`，
+     不处理的话孩子写对了也判错，而且家长肉眼根本看不出区别；
+  2. 全角 ASCII 转半角：中文输入法下打出的 `ａｐｐｌｅ` 也算对，全角空格按普通空格算；
+  3. 删掉零宽字符（`\u200b-\u200d`、`\ufeff`），从网页复制粘贴常常带进来，人眼不可见。
+- 放宽只针对「写法」，不针对「内容」：`dont`（少撇号）仍然判错，不能把判分宽松成永远对。
+
+**熟练度与复习间隔**
+
+`stage` 0→5，答对升一级、答错退一级；下次复习间隔 `[1,1,2,4,7,15]` 天。
+
+**奖励**
+
+- 全部答完才结算，做一半不给。
+- 完成给 `doneReward`（默认 1 星币），全对再抽 `1..perfectBonusMax`（默认 1-3）。
+- 生成 `reward_claim(source_type='vocab', card_draws=0)`，孩子回星球点领取才入账。
+  `source_id` 用 `vocab:<孩子>:<日期>` 而不是自增 id——SQLite 删末行会复用 id，用 id 会撞历史奖励的唯一键。
+
+**接口**
+
+| 方法 | 路径 | 角色 |
+|------|------|------|
+| GET | `/api/vocab/today` | 孩子，返回今天的题（不含答案） |
+| POST | `/api/vocab/answer` | 孩子 `{wordId, choice}` |
+| POST | `/api/vocab/finish` | 孩子，结算并发奖 |
+| GET | `/api/admin/vocab` | 家长，词表 + 参数 |
+| GET | `/api/admin/vocab/report` | 家长，7 天看板 |
+| POST | `/api/admin/vocab/words` | 家长录词 |
+| POST | `/api/admin/vocab/copy` | 家长，把一张词表复制给另一个孩子 |
+| DELETE | `/api/admin/vocab/words/:id` | 家长删词 |
+| PUT | `/api/admin/vocab/settings` | 家长改参数 |
+
+**参数**（`PUT /api/admin/vocab/settings`，越界值会被夹住）
+
+| 参数 | 范围 | 默认 | 说明 |
+|------|------|------|------|
+| `newPerDay` | 1-30 | 5 | 每天新词数 |
+| `doneReward` | 0-20 | 1 | 背完给多少星币 |
+| `perfectBonusMax` | 0-10 | 3 | 全对再抽 1..N |
+| `reviewLimit` | **1**-100 | 20 | 一次最多复习几个 |
+
+一天的题量 ≈ `reviewLimit + newPerDay`（模拟实测上限 25 题），积压时家长靠 `reviewLimit` 减负。
+`reviewLimit` 下限是 1 不是 0：设成 0 等于「永不复习」，学过的词永远到不了 stage 5、
+`已掌握` 会永远是 0——那不是减负，是把功能关了。
+
+**词表复制**：家里两个孩子念同一本书时，家长只粘一遍。同名表合并进目标孩子的同名表，
+已有的词只更新意思、不动熟练度；重复复制是幂等的（第二次 `added: 0`）。
+
+`/api/vocab/today` 有五种状态：`pending`（还有题）、`ready`（都答完但没结算，比如中途刷新）、
+`done`（今天已结算）、`empty`（词表是空的）、`rest`（词库有词，但今天既没有新词也没有到期的复习词）。
+`ready` 必须有：少了它，孩子答完最后一题刷新会看到"还剩 0 个词"卡在那里。
+`rest` 和 `empty` 必须分开：少了 `rest`，一个背了半个月、当天恰好没复习任务的孩子会被通知
+"还没有单词，让爸爸妈妈加进来"，看上去像词丢了一样。`rest` 会带 `nextDue` 和 `daysUntil`，
+界面上说成"3 天后（11 月 25 日）再来复习"。首页卡片同样返回 `rest`，不再显示"新词 0 个 复习 0 个"。
+
+**结算后的错词复习**
+
+`/api/vocab/finish` 和 `/api/vocab/today`（`done` 时）都带 `wrong: [{word, meaning, choice}]`
+（当天答错的词 + 孩子自己填的答案），孩子端一个个翻、可以听读音。
+孩子背完却不知道错哪了，等于白背——这个字段不是可有可无的。
+
+**首页卡片的任务量**
+
+`/api/home` 的 `vocab.plan = {newCount, reviewCount}` 在 `idle` 状态下给出今天实际要做的题数
+（和组卷用同一套 `pickRows`，不会出现"卡片说 5 个、点进去 6 个"）。
+另带 `mastered / totalWords`，卡片上显示"已掌握 X/Y"。
+
+**重复提交 / 多设备**
+
+孩子连点两下、或者 iPad 和手机同时开着，会并发打同一个接口。三处都做了幂等，
+一律返回 400 的业务提示而不是 500：
+
+| 场景 | 做法 |
+|------|------|
+| 两台设备同时拉今天 | 建卷子用 `INSERT OR IGNORE` + 按 `(child_id, day)` 回查，复用先建好的那张 |
+| 同一道题提交两次 | `INSERT OR IGNORE`，`changes === 0` 就回"这道题已经答过了" |
+| 结算两次 | `UPDATE ... WHERE id = ? AND status = 'pending'`，拿不到行就回"今天已经领过了" |
+
+结算那条尤其要拦：不拦的话第二次会走到发奖，`reward_claim` 的唯一键直接抛 500，
+而且理论上可能给孩子发两份。
 
 ### 6.5 家长记录其他奖励 / 花费
 
@@ -541,6 +655,9 @@ interface RewardFxTheme {
 | GET | `/approvals` | 孩子拍照提交的待确认列表 |
 | POST | `/tasks/:id/skip` | 标记没去游泳 |
 | GET/POST/PATCH/DELETE | `/videos` | 视频管理；POST 接收分享文案 |
+| PUT | `/videos/:id/release` | **按孩子上架**：`{ childIds: number[] }` 是最终名单，不在名单里的会下架 |
+| GET | `/children` | 每个孩子的观看概览（次数、累计时长、看完率、今日、最近一次） |
+| GET | `/children/:id/videos` | 单个孩子的影院：每条视频的观看统计 + 每次播放明细 + 近 7 天分布 |
 | POST | `/uploads`, PUT `/uploads/:id/chunks/:n`, POST `/uploads/:id/finish` | 相册视频分片上传 |
 | POST | `/videos/:id/retry` | 重新下载 |
 | GET/POST/PATCH | `/users` | 账号管理（创建、标记身份、重置密码、停用） |
@@ -605,13 +722,13 @@ interface RewardFxTheme {
 |------|------|------|
 | M0 准备 | 购买海外云服务器与域名；**实测 yt-dlp 下载抖音**；配置 HTTPS | 可用的 HTTPS 域名 + 抖音下载可行性结论 |
 | M1 基础框架 | monorepo、PWA 全屏、账号体系（家长建号/双端登录）、联网守卫、数据库与埋点 SDK | iPad 上能全屏登录并记录行为 |
-| M2 学习与钱包 | 任务周期（含周末合并）、家长一键完成与改截止时间、孩子拍照提交、达标判定与连续加成、游泳 20:00 自动发放、家长记录其他收支、账本、背单词占位、待领取奖励（简单动效） | 完整"赚钱"闭环 |
+| M2 学习与钱包 | 任务周期（含周末合并）、家长一键完成与改截止时间、孩子拍照提交、达标判定与连续加成、游泳 20:00 自动发放、家长记录其他收支、账本、背单词（录词/每日一练/拼写题/发奖）、待领取奖励（简单动效） | 完整"赚钱"闭环 |
 | M3 娱乐 | 手机粘贴抖音链接导入、相册分片上传、视频递增计价与 2 遍限制、观看心跳统计 | 完整"花钱"闭环 |
 | M4 情绪价值 | 多邻国式分幕领奖（3 套主题）、连续加成升级动效、抽卡与卡册、昵称/头像/背景、装扮商店 | 吸引力与个性化 |
 | M5 后台完善 | 今日概览、趋势图、行为流水筛选、操作日志、规则配置 | 家长全面可见 |
 
 ## 14. 待细化 / 开放问题
 
-1. 背单词玩法与奖励。
+1. 背单词的进阶玩法（跟读发音评测、课本词表批量导入）；每天新词数与复习上限等参数按真实数据再调。
 2. 后续收费装扮的价格。
 3. 发现新的防刷漏洞时补充 12.1 节。

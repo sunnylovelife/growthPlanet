@@ -146,12 +146,24 @@ export function buildApp(opts: { db: DatabaseSync; clock: Clock; dataDir: string
     { method: "GET", path: "/api/wallet", role: "child", handler: async (ctx) => service.ledger(mustUser(ctx).id) },
     { method: "GET", path: "/api/videos", role: "child", handler: async (ctx) => ({ videos: service.listVideos(mustUser(ctx).id) }) },
     { method: "GET", path: "/api/videos/:id/quote", role: "child", handler: async (ctx) => service.quoteVideo(mustUser(ctx).id, Number(ctx.params.id)) },
-    { method: "POST", path: "/api/videos/:id/play", role: "child", handler: async (ctx) => {
+    { method: "POST", path: "/api/videos/:id/play", role: "child", handler: async (ctx, _res, req) => {
       const body = ctx.body as { quotedPrice?: number | null; idempotencyKey?: string };
-      return service.startPlay(mustUser(ctx).id, Number(ctx.params.id), body.quotedPrice ?? null, body.idempotencyKey || randomBytes(8).toString("hex"));
+      return service.startPlay(mustUser(ctx).id, Number(ctx.params.id), body.quotedPrice ?? null, body.idempotencyKey || randomBytes(8).toString("hex"), String(req.headers["user-agent"] || ""));
     } },
-    { method: "POST", path: "/api/watch/:id/heartbeat", role: "child", handler: async (ctx) => service.heartbeat(mustUser(ctx).id, Number(ctx.params.id), Number((ctx.body as { seconds?: number }).seconds ?? 0)) },
-    { method: "POST", path: "/api/watch/:id/end", role: "child", handler: async (ctx) => service.endWatch(mustUser(ctx).id, Number(ctx.params.id), String((ctx.body as { reason?: string }).reason || "closed"), Number((ctx.body as { seconds?: number }).seconds ?? 0)) },
+    { method: "POST", path: "/api/watch/:id/heartbeat", role: "child", handler: async (ctx) => {
+      const body = ctx.body as { seconds?: number; position?: number; watched?: number; seeks?: number };
+      return service.heartbeat(mustUser(ctx).id, Number(ctx.params.id), {
+        position: Number(body.position ?? body.seconds ?? 0),
+        watched: Number(body.watched ?? body.seconds ?? 0),
+        seeks: Number(body.seeks ?? 0),
+      });
+    } },
+    { method: "POST", path: "/api/watch/:id/end", role: "child", handler: async (ctx) => {
+      const body = ctx.body as { reason?: string; seconds?: number; position?: number; watched?: number; seeks?: number };
+      return service.endWatch(mustUser(ctx).id, Number(ctx.params.id), String(body.reason || "closed"),
+        Number(body.seconds ?? body.position ?? 0),
+        { position: Number(body.position ?? body.seconds ?? 0), watched: Number(body.watched ?? body.seconds ?? 0), seeks: Number(body.seeks ?? 0) });
+    } },
     { method: "POST", path: "/api/rewards/:id/claim", role: "child", handler: async (ctx) => service.claim(mustUser(ctx).id, Number(ctx.params.id)) },
     { method: "POST", path: "/api/events", role: "child", handler: async (ctx) => { service.recordEvents(mustUser(ctx).id, ((ctx.body as { events?: [] }).events) || []); return { ok: true }; } },
     { method: "POST", path: "/api/tasks/:id/submit", role: "child", handler: async (ctx, _res, req) => {
@@ -190,6 +202,13 @@ export function buildApp(opts: { db: DatabaseSync; clock: Clock; dataDir: string
       });
     } },
     { method: "DELETE", path: "/api/admin/videos/:id", role: "parent", handler: async (ctx) => { service.deleteVideo(mustUser(ctx).id, Number(ctx.params.id)); return { ok: true }; } },
+    { method: "PUT", path: "/api/admin/videos/:id/release", role: "parent", handler: async (ctx) => {
+      const body = ctx.body as { childIds?: unknown };
+      const childIds = Array.isArray(body.childIds) ? body.childIds.map(Number).filter((id) => Number.isFinite(id)) : [];
+      return service.setVideoRelease(mustUser(ctx).id, Number(ctx.params.id), childIds);
+    } },
+    { method: "GET", path: "/api/admin/children", role: "parent", handler: async () => ({ children: service.childWatchOverviews() }) },
+    { method: "GET", path: "/api/admin/children/:id/videos", role: "parent", handler: async (ctx) => service.childVideoReport(Number(ctx.params.id)) },
     { method: "POST", path: "/api/admin/uploads", role: "parent", handler: async (ctx) => {
       const body = ctx.body as { filename?: string; parts?: number; videoId?: number };
       const parts = Math.floor(Number(body.parts) || 1);
@@ -242,6 +261,43 @@ export function buildApp(opts: { db: DatabaseSync; clock: Clock; dataDir: string
     { method: "GET", path: "/api/admin/settings", role: "parent", handler: async () => ({ economy: service.economy() }) },
     { method: "PUT", path: "/api/admin/settings", role: "parent", handler: async (ctx) => { service.saveEconomy(mustUser(ctx).id, ctx.body as ReturnType<Service["economy"]>); return { economy: service.economy() }; } },
     { method: "POST", path: "/api/admin/jobs/run", role: "parent", handler: async () => { service.runJobs(); return { ok: true }; } },
+    // ---- 背单词 ----
+    { method: "GET", path: "/api/vocab/today", role: "child", handler: async (ctx) => service.vocabToday(mustUser(ctx).id) },
+    { method: "POST", path: "/api/vocab/answer", role: "child", handler: async (ctx) => {
+      const body = ctx.body as { wordId?: unknown; choice?: unknown };
+      return service.vocabAnswer(mustUser(ctx).id, Number(body.wordId), String(body.choice ?? ""));
+    } },
+    { method: "POST", path: "/api/vocab/finish", role: "child", handler: async (ctx) => service.vocabFinish(mustUser(ctx).id) },
+    { method: "GET", path: "/api/admin/vocab/report", role: "parent", handler: async (ctx) => {
+      const childId = Number(ctx.query.childId);
+      if (!childId) throw new HttpError(400, "请先选一个孩子");
+      return service.vocabReport(childId);
+    } },
+    { method: "GET", path: "/api/admin/vocab", role: "parent", handler: async (ctx) => {
+      const childId = Number(ctx.query.childId);
+      if (!childId) throw new HttpError(400, "请先选一个孩子");
+      return {
+        settings: service.vocabSettings(),
+        lists: service.vocabLists(childId),
+        words: service.vocabWords(childId, ctx.query.listId ? Number(ctx.query.listId) : undefined),
+      };
+    } },
+    { method: "POST", path: "/api/admin/vocab/words", role: "parent", handler: async (ctx) => {
+      const body = ctx.body as { childId?: unknown; listName?: unknown; text?: unknown };
+      const childId = Number(body.childId);
+      if (!childId) throw new HttpError(400, "请先选一个孩子");
+      return service.vocabAddWords(mustUser(ctx).id, childId, String(body.listName ?? ""), String(body.text ?? ""));
+    } },
+    { method: "DELETE", path: "/api/admin/vocab/words/:id", role: "parent", handler: async (ctx) => service.vocabRemoveWord(mustUser(ctx).id, Number(ctx.params.id)) },
+    { method: "POST", path: "/api/admin/vocab/copy", role: "parent", handler: async (ctx) => {
+      const body = ctx.body as { fromChildId?: unknown; toChildId?: unknown; listId?: unknown };
+      const from = Number(body.fromChildId);
+      const to = Number(body.toChildId);
+      const listId = Number(body.listId);
+      if (!from || !to || !listId) throw new HttpError(400, "要指定从哪个孩子、到哪个孩子、哪张词表");
+      return service.vocabCopyList(mustUser(ctx).id, from, to, listId);
+    } },
+    { method: "PUT", path: "/api/admin/vocab/settings", role: "parent", handler: async (ctx) => service.vocabSaveSettings(mustUser(ctx).id, ctx.body as Record<string, number>) },
   ];
 
   function mustUser(ctx: Ctx) {
@@ -251,8 +307,8 @@ export function buildApp(opts: { db: DatabaseSync; clock: Clock; dataDir: string
   function cookiesFromCtx(ctx: Ctx) {
     return (ctx as Ctx & { token?: string }).token;
   }
-  async function sendCover(req: IncomingMessage, res: ServerResponse, id: number, requirePublished: boolean) {
-    const source = service.coverSource(id, requirePublished);
+  async function sendCover(req: IncomingMessage, res: ServerResponse, id: number, childId?: number) {
+    const source = service.coverSource(id, childId);
     if (!existsSync(source.cover)) {
       const ok = await extractCover(source.video, source.cover);
       if (!ok) throw new HttpError(404, "还没有封面");
@@ -276,12 +332,12 @@ export function buildApp(opts: { db: DatabaseSync; clock: Clock; dataDir: string
       if (req.method === "GET" && /^\/api\/admin\/videos\/\d+\/cover/.test(url.split("?")[0])) {
         const user = service.userByToken(cookies(req).gp_session);
         if (!user || user.role !== "parent") throw new HttpError(403, "只有家长可以看");
-        return await sendCover(req, res, Number(url.split("/")[4]), false);
+        return await sendCover(req, res, Number(url.split("/")[4]));
       }
       if (req.method === "GET" && /^\/api\/videos\/\d+\/cover/.test(url.split("?")[0])) {
         const user = service.userByToken(cookies(req).gp_session);
         if (!user || user.role !== "child") throw new HttpError(403, "请用孩子账号");
-        return await sendCover(req, res, Number(url.split("/")[3]), true);
+        return await sendCover(req, res, Number(url.split("/")[3]), user.id);
       }
       if (req.method === "GET" && /^\/api\/admin\/tasks\/\d+\/photo/.test(url.split("?")[0])) {
         const token = cookies(req).gp_session;
@@ -318,6 +374,9 @@ export function buildApp(opts: { db: DatabaseSync; clock: Clock; dataDir: string
       if (res.headersSent) return;
       if (error instanceof HttpError && error.status === 413) res.setHeader("connection", "close");
       if (error instanceof HttpError) return send(res, error.status, { error: error.message });
+      // 背单词模块用自己的错误类型（不 import service 的 HttpError，免得循环依赖）
+      const status = (error as { status?: unknown })?.status;
+      if (typeof status === "number" && error instanceof Error) return send(res, status, { error: error.message });
       const message = error instanceof Error ? error.message : "";
       if (message.includes("UNIQUE")) return send(res, 400, { error: "已经存在，不能重复" });
       console.error(error);

@@ -6,7 +6,9 @@ import { migrate, openDatabase } from "./db.ts";
 import { buildApp } from "./app.ts";
 import { enqueueDownload, enqueueTranscode } from "./download.ts";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+// 打包成 cjs 时 import.meta 会被清空，所以优先用 __dirname；两种格式下都是 ../../.. = 项目根
+const here = typeof __dirname === "string" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, "../../..");
 // GP_DATA_DIR 让 e2e / 多实例可以各用各的数据目录，互不干扰
 const dataDir = process.env.GP_DATA_DIR ? path.resolve(process.env.GP_DATA_DIR) : path.join(root, "data");
 mkdirSync(dataDir, { recursive: true });

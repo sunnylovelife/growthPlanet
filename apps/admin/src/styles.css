@@ -27,3 +27,30 @@ textarea { min-height: 96px; }
 img.photo, video.preview { width: 100%; border-radius: 12px; margin-top: 8px; background: #000; }
 img.cover { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 14px; margin-bottom: 10px; display: block; background: #0e2238; }
 .tabs button.on { background: #f5c16c; color: #3a2500; }
+
+/* 视频上架：按孩子点名字 */
+.release { border-top: 1px solid #24405f; margin-top: 10px; padding-top: 2px; }
+.chip { border: 1px solid #35557a; background: #0e2238; color: #cfe0f2; border-radius: 999px; min-height: 38px; padding: 0 14px; font-weight: 600; }
+.chip.on { background: #2f6b4f; border-color: #3f8f68; color: #eafff4; }
+.chip.plain { border-style: dashed; color: #9fb3c8; font-weight: 500; }
+
+/* 孩子页：概览数字与 7 天柱状 */
+.kid-card { cursor: pointer; }
+.go { color: #f5c16c; font-weight: 700; }
+.stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+.stat-grid.small { grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.stat-grid > div { background: #0e2238; border-radius: 14px; padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; }
+.stat-grid b { font-size: 18px; }
+.stat-grid span { font-size: 11px; color: #9fb3c8; }
+.stat-grid.small b { font-size: 15px; }
+.bars { display: flex; align-items: flex-end; gap: 8px; margin-top: 12px; height: 120px; }
+.bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; height: 100%; gap: 4px; }
+.bar-val { font-size: 11px; color: #9fb3c8; min-height: 14px; }
+.bar-v { flex: 1; width: 100%; display: flex; align-items: flex-end; background: #0e2238; border-radius: 8px; overflow: hidden; }
+.bar-v i { display: block; width: 100%; background: #f5c16c; border-radius: 8px 8px 0 0; transition: height .3s; }
+.bar-day { font-size: 11px; color: #9fb3c8; }
+.watch-row { border-top: 1px solid #24405f; margin-top: 10px; padding-top: 8px; }
+.tag { font-size: 12px; padding: 3px 8px; border-radius: 999px; background: #33465f; color: #cfe0f2; }
+.tag.on { background: #2f6b4f; color: #eafff4; }
+.tiny { font-size: 12px; }
+.wide { width: 100%; }

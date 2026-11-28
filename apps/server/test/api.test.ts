@@ -9,6 +9,10 @@ import test from "node:test";
 import { buildApp } from "../src/app.ts";
 import { MIGRATIONS, migrate, openDatabase } from "../src/db.ts";
 import { idle } from "../src/download.ts";
+import { installFetchShim } from "./http.ts";
+
+// 本机 ulimit -v 是 4GB，内置 fetch 的 undici wasm 起不来，换成 node:http 的替身
+installFetchShim();
 
 function boot(start = "2026-10-28T02:00:00.000Z", webRoot?: string) {
   const clock = { current: new Date(start), now() { return this.current; } };
@@ -18,7 +22,7 @@ function boot(start = "2026-10-28T02:00:00.000Z", webRoot?: string) {
   const built = buildApp({ db, clock, dataDir, webRoot });
   built.service.seed("123456");
   built.service.ensureCurrentWeeks();
-  return { ...built, clock, dataDir };
+  return { ...built, clock, dataDir, db };
 }
 
 async function listen(server: ReturnType<typeof boot>["server"]) {
@@ -360,9 +364,80 @@ test("已上架的视频能截出封面，没上架时孩子看不到", async ()
   }
 });
 
+test("视频可以只上架给某几个孩子，观看数据按孩子分开统计", () => {
+  const { service, dataDir } = boot();
+  const users = service.users();
+  const parentId = users.find((user) => user.username === "parent")!.id as number;
+  const boyId = users.find((user) => user.username === "boy")!.id as number;
+  const girlId = users.find((user) => user.username === "girl")!.id as number;
+  service.otherEntry(parentId, { childIds: [boyId], kind: "income", title: "测试资金", amount: 30 });
+  service.claim(boyId, service.kidHome(boyId).unclaimed[0].id);
+  const file = path.join(dataDir, "clip.mp4");
+  writeFileSync(file, Buffer.from("demo-video"));
+  const saved = service.saveUpload(parentId, "只给儿子看.mp4", file, 100);
+
+  service.setVideoRelease(parentId, saved.id, [boyId]);
+  assert.ok(service.listVideos(boyId).some((row) => row.id === saved.id), "儿子应该能看到");
+  assert.ok(!service.listVideos(girlId).some((row) => row.id === saved.id), "女儿不该看到");
+  assert.throws(() => service.quoteVideo(girlId, saved.id), /没有发给你/);
+
+  const quote = service.quoteVideo(boyId, saved.id) as { price: number };
+  const first = service.startPlay(boyId, saved.id, quote.price, "k1", "unit-test") as { watchId: number; price: number };
+  service.heartbeat(boyId, first.watchId, { position: 50, watched: 40, seeks: 1 });
+  service.endWatch(boyId, first.watchId, "closed", 50, { position: 50, watched: 40, seeks: 1 });
+
+  const second = service.startPlay(boyId, saved.id, 0, "k2", "unit-test") as { watchId: number; price: number };
+  assert.equal(second.price, 0, "第二遍免费");
+  service.endWatch(boyId, second.watchId, "closed", 96, { position: 96, watched: 90, seeks: 0 });
+
+  const report = service.childVideoReport(boyId);
+  const video = report.videos.find((row) => row.id === saved.id)!;
+  assert.equal(video.stats.plays, 2);
+  assert.equal(video.stats.paidPlays, 1);
+  assert.equal(video.stats.freeReplays, 1);
+  assert.equal(video.stats.spend, quote.price, "重看不重复计费");
+  assert.equal(video.stats.watchedSeconds, 130);
+  assert.equal(video.stats.completedPlays, 1, "播到 90% 之后关掉也算看完");
+  assert.equal(video.stats.everCompleted, true);
+  assert.equal(video.stats.seeks, 1);
+  assert.equal(report.summary.plays, 2);
+  assert.equal(report.videos.find((row) => row.id === saved.id)!.released, true);
+
+  service.setVideoRelease(parentId, saved.id, []);
+  const afterOff = service.childVideoReport(boyId).videos.find((row) => row.id === saved.id)!;
+  assert.equal(afterOff.released, false, "下架后不再显示在影院");
+  assert.equal(afterOff.stats.plays, 2, "下架后历史观看数据要留着");
+  assert.equal(service.listVideos(girlId).length, 0);
+});
+
 test("表结构迁移按版本只执行一次", () => {
   const db = openDatabase(":memory:");
   migrate(db);
   migrate(db);
   assert.equal((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, MIGRATIONS.length);
+});
+
+// 改成 focus 布局之后，孩子端只该看到背单词和影院。之前切布局只改了渲染，
+// 库里没领的任务奖励（游泳每晚 20:00 自动发）还在，孩子端就照样弹「有 N 份奖励」，
+// 家长端「今天」也还挂着两条待完成。
+test("孩子切成 focus 布局后，旧的任务奖励作废、两边都不再显示任务", () => {
+  const { service, db } = boot("2026-10-26T12:00:00.000Z");
+  service.runJobs();
+  const boy = service.users().find((user) => user.username === "boy")!;
+  const boyId = boy.id as number;
+  const swim = service.kidHome(boyId).unclaimed.find((item) => item.title.includes("游泳"));
+  assert.ok(swim, "切布局之前，full 布局的孩子应该有游泳奖励");
+
+  db.prepare("UPDATE child_profile SET layout = 'focus' WHERE user_id = ?").run(boyId);
+
+  // 还没轮到 runJobs 的那 30 秒里，前端手里的旧数据也领不走
+  assert.throws(() => service.claim(boyId, swim!.id), /作废/);
+
+  service.runJobs();
+  assert.equal(service.kidHome(boyId).unclaimed.length, 0);
+  assert.equal(service.kidHome(boyId).layout, "focus");
+  assert.equal(service.adminToday().find((child) => child.username === "boy")!.tasks.length, 0);
+  assert.throws(() => service.claim(boyId, swim!.id), /领过/);
+  const revoked = db.prepare("SELECT status, amount FROM reward_claim WHERE id = ?").get(swim!.id) as { status: string; amount: number };
+  assert.deepEqual({ ...revoked }, { status: "revoked", amount: 0 });
 });

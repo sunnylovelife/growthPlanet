@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, flushEvents, newId, track } from "./api";
 import { RewardShow, type ClaimResult } from "./RewardShow";
+import { VocabSession } from "./Vocab";
 
 interface Task {
   id: number;
@@ -15,11 +16,65 @@ interface Task {
   periodStart: string;
   periodEnd: string;
 }
+
+interface VocabOverview {
+  status: "empty" | "idle" | "doing" | "ready" | "done" | "rest";
+  totalWords: number;
+  dueCount: number;
+  mastered?: number;
+  streak?: number;
+  newPerDay?: number;
+  done?: number;
+  total?: number;
+  correct?: number;
+  plan?: { newCount: number; reviewCount: number };
+  summary?: { total: number; correct: number; reward: number; perfect: boolean };
+  /** 今天没题可做时：下次该复习的日子和还要几天 */
+  nextDue?: string | null;
+  daysUntil?: number | null;
+}
+
+/** 星球页那张背单词卡片说什么 */
+function vocabHint(vocab: VocabOverview): string {
+  const streak = (vocab.streak ?? 0) >= 1 ? ` · 连续 ${vocab.streak} 天` : "";
+  const mastered = vocab.totalWords > 0 ? ` · 已掌握 ${vocab.mastered ?? 0}/${vocab.totalWords}` : "";
+  if (vocab.status === "empty") return "还没有单词，等爸爸妈妈加进来";
+  if (vocab.status === "rest") {
+    const days = vocab.daysUntil ?? 0;
+    return days > 0 ? `今天的词都背完了，${days} 天后再复习${mastered}` : `今天的词都背完了${mastered}`;
+  }
+  if (vocab.status === "done") return `今天完成了，答对 ${vocab.summary?.correct ?? 0}/${vocab.summary?.total ?? 0} 个${vocab.summary?.perfect ? "，全对" : ""}${streak}`;
+  if (vocab.status === "ready") return `题都答完了，答对 ${vocab.correct ?? 0}/${vocab.total ?? 0}，去领奖励${streak}`;
+  if (vocab.status === "doing") return `做到一半，还剩 ${Math.max(0, (vocab.total ?? 0) - (vocab.done ?? 0))} 个词${streak}`;
+  const steps = vocab.plan ?? { newCount: vocab.newPerDay ?? 0, reviewCount: vocab.dueCount };
+  const parts: string[] = [];
+  if (steps.newCount > 0) parts.push(`新词 ${steps.newCount} 个`);
+  if (steps.reviewCount > 0) parts.push(`复习 ${steps.reviewCount} 个`);
+  if (!parts.length) parts.push("今天没有要背的");
+  else parts.push(`一共 ${steps.newCount + steps.reviewCount} 题`);
+  return `今天 ${parts.join(" · ")}${mastered}`;
+}
+
+function vocabButton(vocab: VocabOverview): string {
+  if (vocab.status === "empty") return "等家长加词";
+  if (vocab.status === "rest") return "今天休息";
+  if (vocab.status === "done") return "今天完成了";
+  if (vocab.status === "ready") return "去领奖励";
+  if (vocab.status === "doing") return "接着背";
+  return "开始背";
+}
+
+function vocabBlocked(vocab: VocabOverview): boolean {
+  return vocab.status === "empty" || vocab.status === "rest" || vocab.status === "done";
+}
+
 interface Home {
   user: { id: number; nickname: string; outfitId: string; balance: number; displayRole: string; role: string };
+  layout?: "full" | "focus";
   date: string;
+  modules?: { tasks: boolean; vocab: boolean; videos: boolean; album: boolean; me: boolean };
   tasks: Task[];
-  vocab: { name: string; hint: string };
+  vocab: VocabOverview;
   unclaimed: { id: number; amount: number; title: string; cardDraws: number }[];
   notices: { id: number; text: string }[];
   outfits: { id: string; name: string; tagline: string; mascot: string }[];
@@ -51,6 +106,7 @@ export function App() {
   const [error, setError] = useState("");
   const [offline, setOffline] = useState(false);
   const [reward, setReward] = useState<ClaimResult | null>(null);
+  const [vocabOpen, setVocabOpen] = useState(false);
   const [videos, setVideos] = useState<VideoItem[]>([]);
   const [album, setAlbum] = useState<{ name: string; owned: number; total: number; cards: { id: string; name: string; emoji: string; rarity: string; count: number; blurb: string }[] }[]>([]);
   const [quote, setQuote] = useState<{ video: VideoItem; text: string } | null>(null);
@@ -58,6 +114,8 @@ export function App() {
   const [ledger, setLedger] = useState<{ amount: number; title: string; balanceAfter: number; createdAt: string }[]>([]);
   const [nickname, setNickname] = useState("");
   const videoRef = useRef<HTMLVideoElement>(null);
+  // 真正播了多久（暂停不算）、拖了几次进度条，家长端看的就是这些
+  const statsRef = useRef({ watched: 0, seeks: 0, last: 0 });
   const standalone = useMemo(() => window.matchMedia("(display-mode: standalone)").matches || (navigator as Navigator & { standalone?: boolean }).standalone === true, []);
 
   async function loadHome() {
@@ -145,6 +203,7 @@ export function App() {
       return;
     }
     setQuote(null);
+    statsRef.current = { watched: 0, seeks: 0, last: 0 };
     setPlaying({ video: quote.video, watchId: result.watchId!, token: result.token! });
     await loadHome();
   }
@@ -154,15 +213,26 @@ export function App() {
     const timer = window.setInterval(() => {
       const video = videoRef.current;
       if (!video) return;
-      void api(`/api/watch/${playing.watchId}/heartbeat`, { method: "POST", body: JSON.stringify({ seconds: video.currentTime }) }).catch(() => setOffline(true));
+      void api(`/api/watch/${playing.watchId}/heartbeat`, {
+        method: "POST",
+        body: JSON.stringify({
+          seconds: Math.round(video.currentTime),
+          position: Math.round(video.currentTime),
+          watched: Math.round(statsRef.current.watched),
+          seeks: statsRef.current.seeks,
+        }),
+      }).catch(() => setOffline(true));
     }, 10000);
     return () => window.clearInterval(timer);
   }, [playing]);
 
   async function stopPlay(reason: string) {
     if (!playing) return;
-    const seconds = videoRef.current?.currentTime ?? 0;
-    await api(`/api/watch/${playing.watchId}/end`, { method: "POST", body: JSON.stringify({ reason, seconds }) }).catch(() => undefined);
+    const position = Math.round(videoRef.current?.currentTime ?? 0);
+    await api(`/api/watch/${playing.watchId}/end`, {
+      method: "POST",
+      body: JSON.stringify({ reason, seconds: position, position, watched: Math.round(statsRef.current.watched), seeks: statsRef.current.seeks }),
+    }).catch(() => undefined);
     setPlaying(null);
     await openVideos();
   }
@@ -182,6 +252,8 @@ export function App() {
       </div>
     );
   }
+
+  const mods = home.modules ?? { tasks: true, vocab: true, videos: true, album: true, me: true };
 
   return (
     <div className={`app theme-${home.user.outfitId}`}>
@@ -206,7 +278,18 @@ export function App() {
               <button className="primary wide" onClick={() => claimNext().catch((err) => setError(err.message))}>领取</button>
             </section>
           )}
-          {home.tasks.map((task) => (
+          {mods.vocab && (
+            <article className="task vocab-card">
+              <div>
+                <h2>背单词</h2>
+                <p className="muted">{vocabHint(home.vocab)}</p>
+              </div>
+              <button className="primary" type="button" onClick={() => setVocabOpen(true)} disabled={vocabBlocked(home.vocab)}>
+                {vocabButton(home.vocab)}
+              </button>
+            </article>
+          )}
+          {mods.tasks && home.tasks.map((task) => (
             <article className="task" key={task.id}>
               <div>
                 <h2>{task.name}</h2>
@@ -223,12 +306,6 @@ export function App() {
               )}
             </article>
           ))}
-          <article className="task">
-            <div>
-              <h2>{home.vocab.name}</h2>
-              <p className="muted">{home.vocab.hint}</p>
-            </div>
-          </article>
           {error && <p className="error">{error}</p>}
         </>
       )}
@@ -297,9 +374,9 @@ export function App() {
 
       <nav className="nav">
         <button className={tab === "home" ? "on" : ""} onClick={() => { setTab("home"); void loadHome(); }}>星球</button>
-        <button className={tab === "videos" ? "on" : ""} onClick={() => void openVideos()}>影院</button>
-        <button className={tab === "album" ? "on" : ""} onClick={() => { setTab("album"); void api<{ series: typeof album }>("/api/album").then((res) => setAlbum(res.series)); }}>卡册</button>
-        <button className={tab === "me" ? "on" : ""} onClick={() => setTab("me")}>我的</button>
+        {mods.videos && <button className={tab === "videos" ? "on" : ""} onClick={() => void openVideos()}>影院</button>}
+        {mods.album && <button className={tab === "album" ? "on" : ""} onClick={() => { setTab("album"); void api<{ series: typeof album }>("/api/album").then((res) => setAlbum(res.series)); }}>卡册</button>}
+        {mods.me && <button className={tab === "me" ? "on" : ""} onClick={() => setTab("me")}>我的</button>}
       </nav>
 
       {quote && (
@@ -315,9 +392,24 @@ export function App() {
       {playing && (
         <div className="player">
           <div className="row" style={{ padding: 12 }}><button className="ghost" onClick={() => void stopPlay("closed")}>关闭</button><b>{playing.video.title}</b></div>
-          <video ref={videoRef} src={`/media/videos/${playing.video.id}?t=${playing.token}`} playsInline controls autoPlay onEnded={() => void stopPlay("finished")} />
+          <video ref={videoRef} src={`/media/videos/${playing.video.id}?t=${playing.token}`} playsInline controls autoPlay
+            onTimeUpdate={() => {
+              const video = videoRef.current;
+              if (!video) return;
+              const delta = video.currentTime - statsRef.current.last;
+              if (!video.paused && delta > 0 && delta < 1.5) statsRef.current.watched += delta;
+              statsRef.current.last = video.currentTime;
+            }}
+            onSeeking={() => { statsRef.current.seeks += 1; }}
+            onEnded={() => void stopPlay("finished")} />
           <p className="muted" style={{ padding: 12 }}>看完或关闭后，同一次购买还能再看一遍。</p>
         </div>
+      )}
+      {vocabOpen && (
+        <VocabSession
+          onExit={() => { setVocabOpen(false); void loadHome(); }}
+          onFinished={() => { setVocabOpen(false); setTab("home"); void loadHome(); }}
+        />
       )}
       {reward && <RewardShow result={reward} onDone={() => { setReward(null); void loadHome(); }} />}
       {offline && <div className="offline"><div className="panel"><h2>网络断开了</h2><p>连上网络后才能继续，这样爸爸妈妈才能看到完整记录。</p></div></div>}

@@ -202,6 +202,97 @@ export const MIGRATIONS: ((db: DatabaseSync) => void)[] = [
     db.exec("CREATE INDEX IF NOT EXISTS idx_event_log_user_ts ON event_log(user_id, server_ts)");
     db.exec("CREATE INDEX IF NOT EXISTS idx_login_log_created ON login_log(created_at)");
   },
+  // 页面布局：full 保留全部模块，focus 只留背单词、奖励、影院
+  (db) => {
+    addColumn(db, "child_profile", "layout", "TEXT NOT NULL DEFAULT 'full'");
+    db.exec("UPDATE child_profile SET layout = 'focus' WHERE user_id IN (SELECT id FROM user WHERE username IN ('boy', 'girl'))");
+  },
+  // 视频按孩子上架：一条视频可以只给某几个孩子看；观看记录补上"看到哪里、看的是哪一版时长、拖了几次、什么设备"
+  (db) => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS video_release (
+        id INTEGER PRIMARY KEY,
+        video_id INTEGER NOT NULL,
+        child_id INTEGER NOT NULL,
+        published_at TEXT NOT NULL,
+        published_by INTEGER,
+        UNIQUE(video_id, child_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_video_release_child ON video_release(child_id, video_id);
+      CREATE INDEX IF NOT EXISTS idx_video_watch_child ON video_watch(child_id, started_at);
+    `);
+    addColumn(db, "video_watch", "max_position_seconds", "INTEGER NOT NULL DEFAULT 0");
+    addColumn(db, "video_watch", "duration_seconds", "INTEGER NOT NULL DEFAULT 0");
+    addColumn(db, "video_watch", "seek_count", "INTEGER NOT NULL DEFAULT 0");
+    addColumn(db, "video_watch", "device", "TEXT");
+    // 老记录里 watched_seconds 记的就是播放进度，先当成最大进度用
+    db.exec("UPDATE video_watch SET max_position_seconds = watched_seconds WHERE max_position_seconds = 0");
+    db.exec(`UPDATE video_watch SET duration_seconds = COALESCE((SELECT v.duration_seconds FROM video v WHERE v.id = video_watch.video_id), 0) WHERE duration_seconds = 0`);
+    // 原来 published = 1 的视频，补成"所有在读孩子都能看"，升级后行为不变
+    db.exec(`INSERT OR IGNORE INTO video_release (video_id, child_id, published_at, published_by)
+      SELECT v.id, u.id, v.created_at, NULL FROM video v JOIN user u ON u.role = 'child' WHERE v.published = 1`);
+  },
+  // 背单词：词表、单词、熟练度、每日一练。孩子端只留这个模块，奖励也从这里出
+  (db) => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS vocab_list (
+        id INTEGER PRIMARY KEY,
+        child_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(child_id, name)
+      );
+      CREATE TABLE IF NOT EXISTS vocab_word (
+        id INTEGER PRIMARY KEY,
+        child_id INTEGER NOT NULL,
+        list_id INTEGER NOT NULL,
+        word TEXT NOT NULL,
+        meaning TEXT NOT NULL,
+        unit TEXT,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        UNIQUE(child_id, word)
+      );
+      CREATE TABLE IF NOT EXISTS vocab_progress (
+        child_id INTEGER NOT NULL,
+        word_id INTEGER NOT NULL,
+        stage INTEGER NOT NULL DEFAULT 0,
+        right_count INTEGER NOT NULL DEFAULT 0,
+        wrong_count INTEGER NOT NULL DEFAULT 0,
+        last_seen TEXT,
+        due_date TEXT,
+        PRIMARY KEY (child_id, word_id)
+      );
+      CREATE TABLE IF NOT EXISTS vocab_session (
+        id INTEGER PRIMARY KEY,
+        child_id INTEGER NOT NULL,
+        day TEXT NOT NULL,
+        items_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        answered INTEGER NOT NULL DEFAULT 0,
+        correct INTEGER NOT NULL DEFAULT 0,
+        new_count INTEGER NOT NULL DEFAULT 0,
+        review_count INTEGER NOT NULL DEFAULT 0,
+        reward_amount INTEGER NOT NULL DEFAULT 0,
+        bonus INTEGER NOT NULL DEFAULT 0,
+        perfect INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        finished_at TEXT,
+        UNIQUE(child_id, day)
+      );
+      CREATE TABLE IF NOT EXISTS vocab_answer (
+        id INTEGER PRIMARY KEY,
+        session_id INTEGER NOT NULL,
+        word_id INTEGER NOT NULL,
+        correct INTEGER NOT NULL,
+        choice TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(session_id, word_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_vocab_word_child ON vocab_word(child_id, active);
+      CREATE INDEX IF NOT EXISTS idx_vocab_progress_due ON vocab_progress(child_id, due_date);
+    `);
+  },
 ];
 
 export function addColumn(db: DatabaseSync, table: string, column: string, ddl: string): void {

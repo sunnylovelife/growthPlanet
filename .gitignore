@@ -6,6 +6,8 @@ node_modules/
 dist/
 .vite/
 *.tsbuildinfo
+# esbuild 打包出来的测试与一次性验收脚本（scripts/build.mjs）
+.tmp/
 
 # 运行时数据（数据库、视频、照片、上传临时文件）
 /data/
